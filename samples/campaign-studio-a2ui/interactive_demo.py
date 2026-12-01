@@ -23,6 +23,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -66,6 +67,7 @@ generate_asset_studio_with_gemini = (
 )
 generate_creative_with_gemini = deploy_agent.generate_creative_with_gemini
 generate_live_video_with_veo = deploy_agent.generate_live_video_with_veo
+get_genai_backend_status = deploy_agent.get_genai_backend_status
 is_exact_video_url = deploy_agent.is_exact_video_url
 is_grounded_deep_url = deploy_agent.is_grounded_deep_url
 separate_a2ui_data_from_text = deploy_agent.separate_a2ui_data_from_text
@@ -2311,7 +2313,19 @@ async def process_campaign_prompt(
   trend_label = updated_profile.get(
       "trend_name", updated_profile["campaign_title"]
   )
-  model_used = f"{DEFAULT_GEMINI_FLASH_MODEL} (google-genai / Vertex AI)"
+  backend_status = get_genai_backend_status()
+  live_used = False
+  backend_mode = "demo_fallback"
+  backend_notice = (
+      "Live Gemini toggle is off; using deterministic local macro synthesis."
+      if not use_live_gemini
+      else backend_status["detail"]
+  )
+  model_used = (
+      "Local Demo Mode (Deterministic A2UI Macro)"
+      if not use_live_gemini
+      else "Local Demo Mode (No GEMINI_API_KEY set)"
+  )
   thought_summary = (
       f"1. Checked client A2UI capability metadata and routed '{trend_label}'"
       f" to {subagent_route}.\n2. Curated top YouTube videos and 6 grounded"
@@ -2358,10 +2372,24 @@ async def process_campaign_prompt(
             "creative_concepts", []
         )
       updated_profile = _normalize_profile_artifacts(merged, fallback_for_norm)
-      model_used = live_res.get("model_used", DEFAULT_GEMINI_FLASH_MODEL)
+      live_used = True
+      backend_mode = "live_gemini"
+      backend_notice = backend_status["detail"]
+      model_used = live_res.get(
+          "model_used",
+          f"{DEFAULT_GEMINI_FLASH_MODEL} (google-genai SDK · Live)",
+      )
       thought_summary = live_res.get("thought_summary", thought_summary)
       live_gemini_reply = live_res.get("reply", "")
-  elif ground_resources:
+    elif live_res and live_res.get("error"):
+      backend_mode = "live_gemini_error"
+      backend_notice = (
+          f"Live Gemini API call failed ({live_res['error']}); fell back to"
+          " local grounded synthesis."
+      )
+      model_used = "Local Demo Fallback (Live Gemini Error)"
+
+  if not live_used and ground_resources:
     grounded = await fetch_real_grounded_trend_resources(str(trend_label))
     if grounded and (
         grounded.get("youtube_videos") or grounded.get("web_articles")
@@ -2445,6 +2473,10 @@ async def process_campaign_prompt(
       "effective_prompt": effective_prompt,
       "reply": conversational_text,
       "model_used": model_used,
+      "backend_mode": backend_mode,
+      "backend_notice": backend_notice,
+      "live_gemini_configured": bool(backend_status["configured"]),
+      "live_gemini_used": live_used,
       "thought_summary": thought_summary,
       "remote_live_used": bool(remote_reply),
       "subagent": subagent_route,
@@ -3111,6 +3143,64 @@ def build_asset_studio_macro_payload(
   ]
 
 
+def _extract_asset_studio_subject(prompt: str) -> str | None:
+  """Extracts the promoted product or campaign subject from an Asset Studio prompt."""
+  cleaned = prompt.strip()
+  if not cleaned:
+    return None
+  lower_p = cleaned.lower()
+  if any(kw in lower_p for kw in ("labubu", "pop mart", "blind box")):
+    return "Labubu 2027 Launch"
+  if any(kw in lower_p for kw in ("shenron", "dragon ball", "lego")):
+    return "LEGO Shenron #11390"
+  if any(kw in lower_p for kw in ("pixel", "fifa", "world cup")):
+    return "Pixel 10 x FIFA 2026"
+
+  patterns = (
+      (
+          r"\bto promote\s+(.+?)(?:\s+for\s+(?:ads|youtube|google|chrome|"
+          r"android|gemini|cloud|pixel|search|shopping)\b|\s+following\b|"
+          r"\s+using\b|[.,!?;]|$)"
+      ),
+      (
+          r"\b(?:promote|featuring|showcasing|highlighting|launch(?:ing)?)\s+"
+          r"(.+?)(?:\s+for\s+(?:ads|youtube|google)\b|\s+following\b|"
+          r"\s+using\b|[.,!?;]|$)"
+      ),
+      (
+          r"\b(?:ads?|assets?|creatives?|campaign|banners?|videos?)\s+for\s+"
+          r"(.+?)(?:\s+following\b|\s+using\b|\s+under\b|[.,!?;]|$)"
+      ),
+      r"\bfor\s+(.+?)(?:\s+following\b|\s+using\b|\s+under\b|[.,!?;]|$)",
+  )
+  for pat in patterns:
+    match = re.search(pat, cleaned, flags=re.IGNORECASE)
+    if match:
+      candidate = match.group(1).strip(" .,:;!?\"'-")
+      candidate = re.sub(
+          r"^(?:a|an|the)\s+(?:set of\s+)?(?:new\s+)?",
+          "",
+          candidate,
+          flags=re.I,
+      )
+      candidate = re.sub(
+          r"^(?:demand gen|display|search|performance max|single image|"
+          r"responsive)\s+(?:ad|ads|assets?|campaign)\s*(?:for|to promote)?\s*",
+          "",
+          candidate,
+          flags=re.I,
+      ).strip(" .,:;!?\"'-")
+      if 2 <= len(candidate) <= 60:
+        return candidate
+
+  fallback = _extract_custom_subject(cleaned)
+  if fallback and not fallback.startswith("__preset_"):
+    return fallback
+  if 2 <= len(cleaned) <= 60:
+    return cleaned.strip(" .,:;!?\"'")
+  return None
+
+
 async def process_asset_studio_prompt(
     prompt: str = (
         "Generate a set of assets for a Demand Gen single image ad to promote"
@@ -3143,8 +3233,16 @@ async def process_asset_studio_prompt(
   bg_info = GROUNDED_BRAND_GUIDELINES.get(
       brand_guideline, GROUNDED_BRAND_GUIDELINES["Ads"]
   )
+  backend_status = get_genai_backend_status()
+  live_used = False
+  backend_mode = "demo_fallback"
+  backend_notice = (
+      "Live Gemini toggle is off; using deterministic local studio fallback."
+      if not use_live_gemini
+      else backend_status["detail"]
+  )
 
-  # Default Scenario 2 Labubu 2027 preset (matches Google Doc Screenshots 1-12)
+  # Default Scenario 2 preset (overridden dynamically for custom prompts).
   subject_label = "Labubu 2027 Launch"
   metric_badge = "+14%"
   campaign_name = f"{ad_format} (3)"
@@ -3164,15 +3262,16 @@ async def process_asset_studio_prompt(
   thought_summary = (
       f"1. GuidelineManager loaded '{brand_guideline}' Product Area guardrails"
       f" ({bg_info['palette']}).\n"
-      "2. ImageConceptAgent & GeminiImageAgent synthesized 8 multi-ratio"
+      "2. ImageConceptAgent & GeminiImageAgent synthesized 10 multi-ratio"
       f" '{ad_format}' variants for '{prompt}' ({language}).\n"
       "3. ComplianceReviewAgent evaluated all 12 Brand & Legal"
       " compliance dimensions and compiled the 1-node `AssetStudioCanvas`"
       " A2UI v0.9 macro via `emit_a2ui`."
   )
   model_used = (
-      f"{DEFAULT_GEMINI_FLASH_MODEL} + {DEFAULT_IMAGEN_MODEL} +"
-      f" {DEFAULT_VEO_VIDEO_MODEL}"
+      "Local Demo Mode (Deterministic A2UI Macro)"
+      if not use_live_gemini
+      else "Local Demo Mode (No GEMINI_API_KEY set)"
   )
   primary_image_url = (
       "https://images.unsplash.com/photo-1558679908-541bcf1249ff?w=900"
@@ -3211,7 +3310,8 @@ async def process_asset_studio_prompt(
   image_4_title = ""
   image_4_caption = ""
 
-  if "shenron" in lower_p or "dragon ball" in lower_p or "lego" in lower_p:
+  extracted_subject = _extract_asset_studio_subject(prompt)
+  if extracted_subject == "LEGO Shenron #11390":
     subject_label = "LEGO Shenron #11390"
     metric_badge = "+38%"
     headline = f"Summon Iconic Builds with Google {brand_guideline}"
@@ -3224,7 +3324,7 @@ async def process_asset_studio_prompt(
     )
     secondary_image_url = primary_image_url
     extra_source_url = "https://www.lego.com/en-us/aboutus/news/2026/september/lego-icons-dragon-ball-shenron-goku-set"
-  elif "pixel" in lower_p or "fifa" in lower_p or "world cup" in lower_p:
+  elif extracted_subject == "Pixel 10 x FIFA 2026":
     subject_label = "Pixel 10 x FIFA 2026"
     metric_badge = "+24%"
     headline = "Every Pitch Moment in AI Night Sight"
@@ -3244,15 +3344,53 @@ async def process_asset_studio_prompt(
         "Official Google Pixel x FIFA World Cup 2026 global sponsor rights"
         " verified."
     )
-
-  if not generated_video_svg_url:
-    vid_init = await generate_live_video_with_veo(
-        prompt=subject_label,
-        brand_guideline=brand_guideline,
-        hero_image_url=primary_image_url,
+  elif extracted_subject and extracted_subject != "Labubu 2027 Launch":
+    subject_label = extracted_subject
+    metric_badge = "+22%"
+    campaign_name = f"{subject_label} — {ad_format}"
+    headline = f"Discover {subject_label}"[:40]
+    headline_2 = f"{subject_label} on Google {brand_guideline}"[:40]
+    description = (
+        f"Promote {subject_label} with high-contrast {ad_format} creative"
+        f" aligned to Google {brand_guideline} guidelines."
+    )[:90]
+    description_2 = (
+        f"Multi-ratio {language} assets tailored for {subject_label} across"
+        " feed and short-form placements."
+    )[:90]
+    image_1_title = f"{subject_label} — Studio Hero (1.91:1)"
+    image_1_caption = (
+        f"Clean minimalist plinth showcasing {subject_label} under"
+        f" {brand_guideline} brand palette."
     )
-    generated_video_svg_url = vid_init.get("animated_svg_url")
-    video_model_used = vid_init.get("video_model_used")
+    image_2_title = f"{subject_label} — Square Feed Card (1:1)"
+    image_2_caption = (
+        f"Balanced square crop highlighting {subject_label} detail and CTA"
+        " hierarchy."
+    )
+    image_3_title = f"{subject_label} — UI Metric Card (1.91:1)"
+    image_3_caption = (
+        f"Demand Gen visual pairing {subject_label} with a {metric_badge}"
+        " performance callout for compliance review."
+    )
+    image_4_title = f"{subject_label} — Vertical Shorts Cut (9:16)"
+    image_4_caption = (
+        f"Full-screen mobile creative framing {subject_label} inside safe"
+        " margins."
+    )
+    video_title = f"{subject_label} — 15s Motion Storyboard"
+    video_script = (
+        f"Scene 1: Studio plinth reveal of {subject_label}. Scene 2: Close-up"
+        f" product craft with {brand_guideline} palette accents. Scene 3:"
+        f" Call-to-action end-card in {language}."
+    )
+    ai_reasoning = (
+        f"Generated tailored {ad_format} multi-ratio assets for"
+        f" '{subject_label}' following Google {brand_guideline} Brand"
+        f" Guidelines ({bg_info['palette']}) and safe-zone constraints."
+    )
+    slug = urllib.parse.quote(subject_label.replace(" ", "_"))
+    extra_source_url = f"https://en.wikipedia.org/wiki/{slug}"
 
   if use_live_gemini:
     live_res = await generate_asset_studio_with_gemini(
@@ -3263,6 +3401,9 @@ async def process_asset_studio_prompt(
     )
     if live_res and isinstance(live_res.get("llm_fields"), dict):
       lf = live_res["llm_fields"]
+      live_used = True
+      backend_mode = "live_gemini"
+      backend_notice = backend_status["detail"]
       model_used = live_res.get("model_used", model_used)
       generated_image_url = live_res.get("generated_image_url")
       secondary_image_url = (
@@ -3276,19 +3417,19 @@ async def process_asset_studio_prompt(
       subject_label = str(lf.get("subject_label") or subject_label)
       metric_badge = str(lf.get("metric_badge") or metric_badge)
       headline = str(lf.get("headline") or headline)
-      headline_2 = str(lf.get("headline_2") or "")
+      headline_2 = str(lf.get("headline_2") or headline_2)
       description = str(lf.get("description") or description)
-      description_2 = str(lf.get("description_2") or "")
-      video_title = str(lf.get("video_title") or "")
-      video_script = str(lf.get("video_script") or "")
-      image_1_title = str(lf.get("image_1_title") or "")
-      image_1_caption = str(lf.get("image_1_caption") or "")
-      image_2_title = str(lf.get("image_2_title") or "")
-      image_2_caption = str(lf.get("image_2_caption") or "")
-      image_3_title = str(lf.get("image_3_title") or "")
-      image_3_caption = str(lf.get("image_3_caption") or "")
-      image_4_title = str(lf.get("image_4_title") or "")
-      image_4_caption = str(lf.get("image_4_caption") or "")
+      description_2 = str(lf.get("description_2") or description_2)
+      video_title = str(lf.get("video_title") or video_title)
+      video_script = str(lf.get("video_script") or video_script)
+      image_1_title = str(lf.get("image_1_title") or image_1_title)
+      image_1_caption = str(lf.get("image_1_caption") or image_1_caption)
+      image_2_title = str(lf.get("image_2_title") or image_2_title)
+      image_2_caption = str(lf.get("image_2_caption") or image_2_caption)
+      image_3_title = str(lf.get("image_3_title") or image_3_title)
+      image_3_caption = str(lf.get("image_3_caption") or image_3_caption)
+      image_4_title = str(lf.get("image_4_title") or image_4_title)
+      image_4_caption = str(lf.get("image_4_caption") or image_4_caption)
       ai_reasoning = str(lf.get("ai_reasoning") or ai_reasoning)
       thought_summary = str(lf.get("thought_summary") or thought_summary)
       claims_status = str(lf.get("claims_check_status") or claims_status)
@@ -3323,6 +3464,23 @@ async def process_asset_studio_prompt(
         extra_source_url = web_arts[0].get("url", extra_source_url)
       elif yt_vids:
         extra_source_url = yt_vids[0].get("url", extra_source_url)
+    elif live_res and live_res.get("error"):
+      backend_mode = "live_gemini_error"
+      backend_notice = (
+          f"Live Gemini/Imagen call failed ({live_res['error']}); fell back to"
+          " local studio assets."
+      )
+      model_used = "Local Demo Fallback (Live Gemini Error)"
+
+  if not generated_video_svg_url:
+    vid_init = await generate_live_video_with_veo(
+        prompt=subject_label,
+        brand_guideline=brand_guideline,
+        hero_image_url=primary_image_url,
+        use_live_gemini=False,
+    )
+    generated_video_svg_url = vid_init.get("animated_svg_url")
+    video_model_used = vid_init.get("video_model_used")
 
   # Also ground with cached YouTube/Web resources if not already overridden
   grounded_cached = _GROUNDED_TREND_CACHE.get("labubu")
@@ -3521,6 +3679,10 @@ async def process_asset_studio_prompt(
       "details": details_obj,
       "active_macro": "AssetStudioCanvas",
       "model_used": model_used,
+      "backend_mode": backend_mode,
+      "backend_notice": backend_notice,
+      "live_gemini_configured": bool(backend_status["configured"]),
+      "live_gemini_used": live_used,
       "thought_summary": thought_summary,
       "subagent": (
           "MarketingOrchestrator -> CreativeAgent (ImageConceptAgent +"
@@ -4131,6 +4293,9 @@ HTML_PAGE = """<!DOCTYPE html>
         </button>
       </div>
       <div style="display:flex;align-items:center;gap:10px;">
+        <span id="backendStatusBadge" title="Export GEMINI_API_KEY or GOOGLE_CLOUD_PROJECT before starting interactive_demo.py to enable live Gemini 2.5 & Imagen 3." style="font-size:11.5px;background:#fef7e0;color:#b06000;border:1px solid #fde293;padding:4px 10px;border-radius:99px;font-weight:600;">
+          ● Checking backend...
+        </span>
         <span id="savedContextBadge" style="font-size:11.5px;background:#f1f3f4;padding:4px 10px;border-radius:99px;font-weight:500;">
           Context Library: 0 Saved
         </span>
@@ -4385,6 +4550,10 @@ HTML_PAGE = """<!DOCTYPE html>
             <input type="file" multiple accept="image/*,.pdf,.doc,.docx" style="display:none;" onchange="handleModalFileSelect(this)" />
           </label>
           <div style="border:1px solid var(--border);border-radius:8px;padding:6px 10px;">
+            <div style="font-size:10.5px;color:var(--muted);">Reference label</div>
+            <input id="uploadCustomTypeInput" type="text" value="Brand Reference" style="width:100%;border:none;outline:none;font-family:inherit;font-size:13px;background:transparent;padding:2px 0;" />
+          </div>
+          <div style="border:1px solid var(--border);border-radius:8px;padding:6px 10px;">
             <div style="font-size:10.5px;color:var(--muted);">Brand guidelines</div>
             <select id="modalBrandGuidelineSelect" style="width:100%;border:none;outline:none;font-family:inherit;font-size:13px;background:transparent;padding:2px 0;"></select>
           </div>
@@ -4396,6 +4565,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div id="modalDropzonePreview" style="background:#f8fafd;border:1px dashed #dadce0;border-radius:16px;padding:24px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:#3c4043;min-height:210px;">
           <span class="material-icons-outlined" style="font-size:28px;color:var(--muted);margin-bottom:8px;">file_copy</span>
           <div style="font-size:13.5px;">Images and files you add will appear here.</div>
+          <div id="modalSelectedFilesList" style="margin-top:10px;font-size:12px;color:#137333;"></div>
         </div>
       </div>
       <div style="display:flex;justify-content:flex-end;margin-top:18px;">
@@ -4451,14 +4621,59 @@ HTML_PAGE = """<!DOCTYPE html>
     let selectedPlatform = 'all';
     let savedTrends = new Set();
 
-    async function initDemo() {
-      const res = await fetch('/api/payload');
-      currentData = await res.json();
-      if (currentData.asset_studio_bundle) {
-        assetStudioData = currentData.asset_studio_bundle;
+    function escapeHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function updateBackendStatusBadge(data) {
+      const badge = document.getElementById('backendStatusBadge');
+      if (!badge || !data) return;
+      const isLiveConfigured = Boolean(data.live_gemini_configured);
+      const isLiveUsed = Boolean(data.live_gemini_used);
+      const mode = data.backend_mode || 'demo_fallback';
+      if (mode === 'live_gemini_error') {
+        badge.style.background = '#fce8e6';
+        badge.style.color = '#c5221f';
+        badge.style.borderColor = '#f28b82';
+        badge.textContent = '⚠ Live Gemini Error (Fallback)';
+        badge.title = data.backend_notice || 'Live Gemini call failed.';
+      } else if (isLiveUsed || isLiveConfigured) {
+        badge.style.background = '#e6f4ea';
+        badge.style.color = '#137333';
+        badge.style.borderColor = '#81c995';
+        badge.textContent = isLiveUsed ? '● Live Gemini Active' : '● Live Gemini Ready';
+        badge.title = data.backend_notice || 'Live google-genai credentials detected.';
+      } else {
+        badge.style.background = '#fef7e0';
+        badge.style.color = '#b06000';
+        badge.style.borderColor = '#fde293';
+        badge.textContent = '● Local Demo Mode (No API Key)';
+        badge.title = data.backend_notice || 'Export GEMINI_API_KEY or GOOGLE_CLOUD_PROJECT for live Gemini 2.5 calls.';
       }
-      document.getElementById('expandedCountLabel').textContent = currentData.expanded_count;
-      renderExploreTrendsGrid();
+    }
+
+    async function initDemo() {
+      try {
+        const res = await fetch('/api/payload');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        currentData = await res.json();
+        if (currentData.asset_studio_bundle) {
+          assetStudioData = currentData.asset_studio_bundle;
+        }
+        document.getElementById('expandedCountLabel').textContent = currentData.expanded_count;
+        updateBackendStatusBadge(currentData);
+        renderExploreTrendsGrid();
+      } catch (err) {
+        console.error('Failed to load /api/payload:', err);
+        const grid = document.getElementById('exploreTrendsGrid');
+        if (grid) {
+          grid.innerHTML = `<div style="padding:18px;background:#fce8e6;color:#c5221f;border-radius:12px;font-size:13px;">Could not reach local demo backend at <code>/api/payload</code> (${escapeHtml(err.message)}). Confirm <code>interactive_demo.py</code> is running.</div>`;
+        }
+      }
     }
 
     function buildSparklineSvg(points) {
@@ -4590,12 +4805,13 @@ HTML_PAGE = """<!DOCTYPE html>
       loadingEl.style.color = '#0b57d0';
       loadingEl.style.fontFamily = "'Roboto Mono', monospace";
       loadingEl.innerHTML = useLive
-        ? `⏳ Calling Gemini Backend (google-genai) for "${promptText}" & compiling A2UI @macro...`
-        : `⚡ Compiling A2UI @macro for "${promptText}"...`;
+        ? `⏳ Calling backend <code>POST /api/chat</code> for "${escapeHtml(promptText)}" & compiling A2UI @macro...`
+        : `⚡ Calling backend <code>POST /api/chat</code> (Local Demo Mode) for "${escapeHtml(promptText)}"...`;
       stream.appendChild(loadingEl);
       stream.scrollTop = stream.scrollHeight;
 
       let res;
+      let parsedData;
       try {
         res = await fetch('/api/chat', {
           method: 'POST',
@@ -4607,11 +4823,29 @@ HTML_PAGE = """<!DOCTYPE html>
             a2ui_action: a2uiAction
           })
         });
+        parsedData = await res.json();
+        if (!res.ok || parsedData.error) {
+          throw new Error(parsedData.error || `HTTP ${res.status}`);
+        }
+      } catch (err) {
+        console.error('POST /api/chat failed:', err);
+        const errEl = document.createElement('div');
+        errEl.style.padding = '12px 14px';
+        errEl.style.background = '#fce8e6';
+        errEl.style.border = '1px solid #f28b82';
+        errEl.style.borderRadius = '12px';
+        errEl.style.fontSize = '12.5px';
+        errEl.style.color = '#c5221f';
+        errEl.innerHTML = `<strong>Backend request failed:</strong> ${escapeHtml(err.message || err)}. Check the terminal running <code>interactive_demo.py</code>.`;
+        stream.appendChild(errEl);
+        stream.scrollTop = stream.scrollHeight;
+        return;
       } finally {
         if (loadingEl.parentNode) loadingEl.parentNode.removeChild(loadingEl);
       }
 
-      currentData = await res.json();
+      currentData = parsedData;
+      updateBackendStatusBadge(currentData);
       document.getElementById('expandedCountLabel').textContent = currentData.expanded_count;
 
       const trendTitle = currentData.profile.trend_name || currentData.profile.campaign_title;
@@ -4621,7 +4855,7 @@ HTML_PAGE = """<!DOCTYPE html>
         `ADK · @macro: ${currentData.active_macro}`;
       const modelFooter = document.getElementById('activeGeminiModelFooter');
       if (modelFooter) {
-        modelFooter.textContent = `Model: ${currentData.model_used}`;
+        modelFooter.textContent = `Backend: ${currentData.model_used}`;
       }
 
       appendChatTurn(promptText, currentData, a2uiAction);
@@ -4634,7 +4868,7 @@ HTML_PAGE = """<!DOCTYPE html>
       } else {
         canvasMode = 'studio';
         studioTabIdx = currentData.active_tab_index || 0;
-        setActiveStepPill('stepBtnStudio');
+        setActiveStepPill('stepBtn2');
       }
       syncModeButtons();
       renderRightCanvas();
@@ -4644,38 +4878,49 @@ HTML_PAGE = """<!DOCTYPE html>
       const stream = document.getElementById('chatThreadStream');
       const trendTitle = data.profile.trend_name || data.profile.campaign_title;
       const actionBadge = a2uiAction
-        ? `<div style="font-size:10.5px;color:#0b57d0;font-family:'Roboto Mono',monospace;margin-bottom:4px;">⚡ Inbound A2UI Action: ${a2uiAction.name}</div>`
+        ? `<div style="font-size:10.5px;color:#0b57d0;font-family:'Roboto Mono',monospace;margin-bottom:4px;">⚡ Inbound A2UI Action: ${escapeHtml(a2uiAction.name)}</div>`
+        : '';
+      const isLiveUsed = Boolean(data.live_gemini_used);
+      const isErrorFallback = data.backend_mode === 'live_gemini_error';
+      const badgeStyle = isLiveUsed
+        ? 'color:#137333;background:#e6f4ea;'
+        : (isErrorFallback ? 'color:#c5221f;background:#fce8e6;' : 'color:#b06000;background:#fef7e0;');
+      const backendNoticeBlock = (!isLiveUsed && data.backend_notice)
+        ? `<div style="margin-bottom:8px;padding:7px 10px;border-radius:8px;font-size:11.5px;line-height:1.45;${isErrorFallback ? 'background:#fce8e6;color:#c5221f;border:1px solid #f28b82;' : 'background:#fef7e0;color:#8a4b00;border:1px solid #fde293;'}">
+             <strong>${isErrorFallback ? 'Live Gemini Error:' : 'Local Demo Mode:'}</strong> ${escapeHtml(data.backend_notice)}
+           </div>`
         : '';
       const thoughtBlock = data.thought_summary
         ? `<details style="margin-bottom:8px;background:#f8fafd;border:1px solid #d3e3fd;border-radius:8px;padding:6px 10px;font-size:11.5px;color:#3c4043;">
-             <summary style="cursor:pointer;font-weight:600;color:#0b57d0;">🧠 Gemini Model Thinking Trace (${data.model_used})</summary>
-             <div style="margin-top:6px;white-space:pre-line;line-height:1.45;">${data.thought_summary}</div>
+             <summary style="cursor:pointer;font-weight:600;color:#0b57d0;">🧠 Agent Execution Trace (${escapeHtml(data.model_used)})</summary>
+             <div style="margin-top:6px;white-space:pre-line;line-height:1.45;">${escapeHtml(data.thought_summary)}</div>
            </details>`
         : '';
 
       const turnHtml = `
         <div style="align-self:flex-end;background:#e8f0fe;color:#041e49;padding:10px 16px;border-radius:18px 18px 4px 18px;max-width:85%;font-size:13.5px;">
-          ${actionBadge}${promptText}
+          ${actionBadge}${escapeHtml(promptText)}
         </div>
         <div style="display:flex;gap:12px;align-items:flex-start;">
           <div style="width:28px;height:28px;border-radius:50%;background:#d3e3fd;color:#0b57d0;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex-shrink:0;">
             S
           </div>
           <div style="flex:1;">
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
               <span style="font-size:13px;font-weight:600;">Trends Agent</span>
-              <span style="font-size:10.5px;color:#137333;background:#e6f4ea;padding:2px 7px;border-radius:99px;font-weight:600;">${data.model_used}</span>
+              <span style="font-size:10.5px;${badgeStyle}padding:2px 7px;border-radius:99px;font-weight:600;">${escapeHtml(data.model_used)}</span>
             </div>
             <div style="font-size:11px;font-family:'Roboto Mono',monospace;background:#f0f4f9;color:#0b57d0;padding:5px 9px;border-radius:8px;margin-bottom:8px;">
-              ${data.subagent} · emit_a2ui (${data.a2ui_protocol.emit_a2ui_mime_type}) → ${data.expanded_count} A2UI v0.9 nodes
+              ${escapeHtml(data.subagent)} · emit_a2ui (${escapeHtml(data.a2ui_protocol.emit_a2ui_mime_type)}) → ${data.expanded_count} A2UI v0.9 nodes
             </div>
+            ${backendNoticeBlock}
             ${thoughtBlock}
             <div style="font-size:13.5px;line-height:1.55;color:#1f1f1f;margin-bottom:12px;white-space:pre-line;">
-              ${data.reply}
+              ${escapeHtml(data.reply)}
             </div>
             <div onclick="switchScenarioTab('about')" style="display:inline-flex;align-items:center;gap:10px;background:#f0f4f9;border:1px solid #d3e3fd;padding:10px 16px;border-radius:14px;cursor:pointer;font-size:13px;font-weight:500;">
               <span class="material-icons-outlined" style="font-size:18px;color:#1f1f1f;">query_stats</span>
-              ${trendTitle}
+              ${escapeHtml(trendTitle)}
             </div>
             <div style="display:flex;gap:8px;margin-top:10px;color:var(--muted);">
               <span class="material-icons-outlined" style="font-size:16px;cursor:pointer;" title="Helpful">thumb_up</span>
@@ -4878,6 +5123,147 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function closeCommentModal() {
       document.getElementById('commentModal').style.display = 'none';
+    }
+
+    function renderSixTabCampaignStudio(container, p) {
+      const tabNames = [
+        'Overview',
+        'Explore Trends',
+        'Personas',
+        'Master Brief',
+        'Compliance',
+        'MMM Optimize'
+      ];
+      const idx = Math.max(0, Math.min(tabNames.length - 1, Number(studioTabIdx) || 0));
+      const tabsBar = tabNames.map((label, i) => `
+        <button type="button" class="plat-pill ${i === idx ? 'active' : ''}" onclick="studioTabIdx=${i}; renderRightCanvas();">
+          ${label}
+        </button>
+      `).join('');
+
+      const recs = (p.recommendations || []).map(r => `
+        <div style="border:1px solid #dadce0;border-radius:12px;padding:12px;background:#fff;display:flex;justify-content:space-between;align-items:center;gap:12px;">
+          <div>
+            <div style="font-size:12.5px;font-weight:600;color:#1f1f1f;">${escapeHtml(r.channel)}</div>
+            <div style="font-size:12.5px;color:#3c4043;margin-top:2px;">${escapeHtml(r.recommendation)}</div>
+          </div>
+          <span style="font-size:11.5px;font-weight:600;background:#e6f4ea;color:#137333;padding:4px 10px;border-radius:99px;white-space:nowrap;">
+            ${escapeHtml(r.impact)}
+          </span>
+        </div>
+      `).join('');
+
+      let tabBody = '';
+      if (idx === 0) {
+        tabBody = `
+          <div style="background:#f8fafd;border:1px solid #d3e3fd;border-radius:16px;padding:18px;margin-bottom:14px;">
+            <h2 style="margin:0 0 6px 0;font-size:19px;">${escapeHtml(p.campaign_title)}</h2>
+            <p style="margin:0 0 12px 0;font-size:13.5px;color:#3c4043;">${escapeHtml(p.campaign_subtitle || p.executive_summary)}</p>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px;">
+              <span style="background:#e8f0fe;color:#1967d2;padding:4px 10px;border-radius:99px;">Region: ${escapeHtml(p.location_filter || 'Global')}</span>
+              <span style="background:#e6f4ea;color:#137333;padding:4px 10px;border-radius:99px;">Audience: ${escapeHtml(p.audience_filter || 'Core Segment')}</span>
+              <span style="background:#fef7e0;color:#b06000;padding:4px 10px;border-radius:99px;">Product: ${escapeHtml(p.product_filter || p.trend_name)}</span>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;">
+            <div style="border:1px solid #dadce0;border-radius:14px;padding:14px;background:#fff;">
+              <div style="font-size:11.5px;color:var(--muted);">Projected ROAS</div>
+              <div style="font-size:20px;font-weight:700;color:#0b57d0;margin-top:4px;">${escapeHtml(p.roas || '4.8x')}</div>
+            </div>
+            <div style="border:1px solid #dadce0;border-radius:14px;padding:14px;background:#fff;">
+              <div style="font-size:11.5px;color:var(--muted);">Expected CTR</div>
+              <div style="font-size:20px;font-weight:700;color:#137333;margin-top:4px;">${escapeHtml(p.ctr || '3.9%')}</div>
+            </div>
+            <div style="border:1px solid #dadce0;border-radius:14px;padding:14px;background:#fff;">
+              <div style="font-size:11.5px;color:var(--muted);">Brand Lift</div>
+              <div style="font-size:20px;font-weight:700;color:#1f1f1f;margin-top:4px;">${escapeHtml(p.brand_lift || '+11.4%')}</div>
+            </div>
+          </div>
+        `;
+      } else if (idx === 1) {
+        tabBody = `
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px;">
+            <div style="border:1px solid #dadce0;border-radius:14px;padding:16px;background:#fff;">
+              <div style="font-size:11.5px;font-weight:600;color:#137333;margin-bottom:4px;">${escapeHtml(p.trend_1_growth || '+380% Breakout')}</div>
+              <div style="font-size:15px;font-weight:600;margin-bottom:6px;">${escapeHtml(p.trend_1_title || p.trend_name)}</div>
+              <div style="font-size:13px;color:#3c4043;line-height:1.5;">${escapeHtml(p.trend_1_summary || p.executive_summary)}</div>
+            </div>
+            <div style="border:1px solid #dadce0;border-radius:14px;padding:16px;background:#fff;">
+              <div style="font-size:11.5px;font-weight:600;color:#0b57d0;margin-bottom:4px;">${escapeHtml(p.trend_2_growth || '+240% Surge')}</div>
+              <div style="font-size:15px;font-weight:600;margin-bottom:6px;">${escapeHtml(p.trend_2_title || 'Cross-Platform Creator Velocity')}</div>
+              <div style="font-size:13px;color:#3c4043;line-height:1.5;">${escapeHtml(p.trend_2_summary || p.user_participation)}</div>
+            </div>
+          </div>
+          <button type="button" class="step-pill" onclick="switchScenarioTab('about')">
+            Open Full Trend Deep-Dive & 40 Posts →
+          </button>
+        `;
+      } else if (idx === 2) {
+        tabBody = `
+          <div style="border:1px solid #dadce0;border-radius:16px;padding:18px;background:#fff;">
+            <div style="font-size:11.5px;color:#0b57d0;font-weight:600;text-transform:uppercase;letter-spacing:0.4px;margin-bottom:6px;">PersonaResearcher · PersonaInsightsCard Macro</div>
+            <h2 style="margin:0 0 10px 0;font-size:18px;">${escapeHtml(p.persona_name)}</h2>
+            <p style="font-size:13.5px;line-height:1.6;color:#3c4043;margin:0 0 12px 0;"><strong>Core Motivation:</strong> ${escapeHtml(p.persona_motivation)}</p>
+            <div style="background:#f0f4f9;border-left:4px solid #0b57d0;padding:12px 14px;border-radius:8px;font-size:13.5px;color:#041e49;">
+              <strong>Recommended Creative Hook:</strong> “${escapeHtml(p.persona_hook)}”
+            </div>
+          </div>
+        `;
+      } else if (idx === 3) {
+        tabBody = `
+          <div style="border:1px solid #dadce0;border-radius:16px;padding:18px;background:#fff;">
+            <div style="font-size:11.5px;color:#0b57d0;font-weight:600;text-transform:uppercase;letter-spacing:0.4px;margin-bottom:6px;">AssetGenerator · CreativeBriefCard Macro</div>
+            <h2 style="margin:0 0 10px 0;font-size:18px;">${escapeHtml(p.brief_title)}</h2>
+            <p style="font-size:13.5px;line-height:1.6;color:#3c4043;margin:0 0 12px 0;"><strong>Campaign Objective:</strong> ${escapeHtml(p.brief_objective)}</p>
+            <p style="font-size:13.5px;line-height:1.6;color:#3c4043;margin:0 0 14px 0;"><strong>Single-Minded Proposition:</strong> ${escapeHtml(p.persona_hook)}</p>
+            <button type="button" onclick="showStep5AssetStudio('drafts')" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:8px 16px;font-size:12.5px;font-weight:600;cursor:pointer;">
+              Launch Creative Asset Studio →
+            </button>
+          </div>
+        `;
+      } else if (idx === 4) {
+        tabBody = `
+          <div style="border:1px solid #dadce0;border-radius:16px;padding:18px;background:#fff;">
+            <div style="font-size:11.5px;color:#137333;font-weight:600;text-transform:uppercase;letter-spacing:0.4px;margin-bottom:6px;">AssetReviewer · AssetApprovalCard Macro</div>
+            <h2 style="margin:0 0 10px 0;font-size:18px;">${escapeHtml(p.hero_asset_title)}</h2>
+            <div style="display:inline-block;background:#e6f4ea;color:#137333;padding:4px 12px;border-radius:99px;font-size:12px;font-weight:600;margin-bottom:12px;">
+              ${escapeHtml(p.hero_asset_compliance)}
+            </div>
+            <p style="font-size:13.5px;line-height:1.6;color:#3c4043;margin:0 0 14px 0;">${escapeHtml(p.compliance_audit_notes || 'Verified brand tone, claim substantiation, safe zones, and third-party IP guardrails.')}</p>
+            <button type="button" onclick="showStep5AssetStudio('inspector')" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:8px 16px;font-size:12.5px;font-weight:600;cursor:pointer;">
+              Open 12-Point Compliance Inspector →
+            </button>
+          </div>
+        `;
+      } else {
+        tabBody = `
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px;">
+            <div style="border:1px solid #dadce0;border-radius:14px;padding:14px;background:#fff;">
+              <div style="font-size:11.5px;color:var(--muted);">Projected ROAS</div>
+              <div style="font-size:19px;font-weight:700;color:#0b57d0;margin-top:4px;">${escapeHtml(p.roas || '4.8x')}</div>
+            </div>
+            <div style="border:1px solid #dadce0;border-radius:14px;padding:14px;background:#fff;">
+              <div style="font-size:11.5px;color:var(--muted);">CTR</div>
+              <div style="font-size:19px;font-weight:700;color:#137333;margin-top:4px;">${escapeHtml(p.ctr || '3.9%')}</div>
+            </div>
+            <div style="border:1px solid #dadce0;border-radius:14px;padding:14px;background:#fff;">
+              <div style="font-size:11.5px;color:var(--muted);">Brand Lift</div>
+              <div style="font-size:19px;font-weight:700;color:#1f1f1f;margin-top:4px;">${escapeHtml(p.brand_lift || '+11.4%')}</div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:10px;">${recs}</div>
+        `;
+      }
+
+      container.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:14px;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">${tabsBar}</div>
+          <button type="button" class="step-pill" onclick="switchScenarioTab('about')">
+            Back to Trend Explanation
+          </button>
+        </div>
+        ${tabBody}
+      `;
     }
 
     function renderRightCanvas() {
@@ -5327,29 +5713,67 @@ HTML_PAGE = """<!DOCTYPE html>
         ? document.getElementById('s2LiveGeminiToggle').checked
         : true;
 
+      const submitBtnIds = ['s2QuickSubmitBtn', 's2DraftSubmitBtn', 's2VariantSubmitBtn'];
+      const prevBtnLabels = {};
+      submitBtnIds.forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) {
+          prevBtnLabels[id] = btn.innerHTML;
+          btn.disabled = true;
+          btn.textContent = '⏳ Calling Backend...';
+        }
+      });
+
       const statusBanner = document.getElementById('s2LiveStatusBanner');
       if (statusBanner) {
         statusBanner.style.display = 'flex';
+        statusBanner.style.background = '#f0f4f9';
+        statusBanner.style.color = '#0b57d0';
         statusBanner.innerHTML = `
           <span class="material-icons-outlined" style="font-size:18px;color:#0b57d0;">autorenew</span>
-          <span>Calling Live Backends (No Cache): <strong>Image</strong> (<code>imagen-3.0-generate-002</code>) + <strong>Video</strong> (<code>veo-2.0-generate-001</code>) + <strong>Text & 12 Compliance Checks</strong> (<code>gemini-2.5-flash</code>) for <strong>${s2SelectedFormat}</strong> · Guideline: <strong>${s2SelectedGuideline}</strong> · Language: <strong>${s2SelectedLanguage}</strong>...</span>
+          <span>Calling backend <code>POST /api/asset_studio</code> for <strong>${escapeHtml(promptText.slice(0, 80))}</strong> (${escapeHtml(s2SelectedFormat)} · ${escapeHtml(s2SelectedGuideline)} · ${escapeHtml(s2SelectedLanguage)})...</span>
         `;
       }
 
-      const res = await fetch('/api/asset_studio', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          prompt: promptText,
-          ad_format: s2SelectedFormat,
-          brand_guideline: s2SelectedGuideline,
-          language: s2SelectedLanguage,
-          selected_templates: Array.from(s2SelectedTemplates),
-          uploaded_references: s2UploadedRefs,
-          use_live_gemini: useLive
-        })
-      });
-      assetStudioData = await res.json();
+      let parsedData;
+      try {
+        const res = await fetch('/api/asset_studio', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            prompt: promptText,
+            ad_format: s2SelectedFormat,
+            brand_guideline: s2SelectedGuideline,
+            language: s2SelectedLanguage,
+            selected_templates: Array.from(s2SelectedTemplates),
+            uploaded_references: s2UploadedRefs,
+            use_live_gemini: useLive
+          })
+        });
+        parsedData = await res.json();
+        if (!res.ok || parsedData.error) {
+          throw new Error(parsedData.error || `HTTP ${res.status}`);
+        }
+      } catch (err) {
+        console.error('POST /api/asset_studio failed:', err);
+        submitBtnIds.forEach(id => {
+          const btn = document.getElementById(id);
+          if (btn && prevBtnLabels[id] != null) {
+            btn.disabled = false;
+            btn.innerHTML = prevBtnLabels[id];
+          }
+        });
+        if (statusBanner) {
+          statusBanner.style.display = 'flex';
+          statusBanner.style.background = '#fce8e6';
+          statusBanner.style.color = '#c5221f';
+          statusBanner.innerHTML = `<strong>Backend request failed:</strong> ${escapeHtml(err.message || err)}`;
+        }
+        return;
+      }
+
+      assetStudioData = parsedData;
+      updateBackendStatusBadge(assetStudioData);
       s2SelectedFormat = assetStudioData.ad_format || s2SelectedFormat;
       s2SelectedGuideline = assetStudioData.brand_guideline || s2SelectedGuideline;
       s2SelectedLanguage = assetStudioData.language || s2SelectedLanguage;
@@ -5373,33 +5797,49 @@ HTML_PAGE = """<!DOCTYPE html>
       const baseSubject = (assetStudioData && assetStudioData.subject) || 'Campaign Creative';
       const fullPrompt = `${baseSubject} — ${modInstruction}`;
       const btn = document.getElementById('s2ModifyWithGeminiBtn');
+      const prevLabel = btn ? btn.textContent : '';
       if (btn) {
         btn.disabled = true;
-        btn.textContent = '⏳ Calling Live Imagen 3 & Gemini...';
+        btn.textContent = '⏳ Calling Backend...';
       }
-      const res = await fetch('/api/asset_studio', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          prompt: fullPrompt,
-          ad_format: s2SelectedFormat,
-          brand_guideline: s2SelectedGuideline,
-          language: s2SelectedLanguage,
-          selected_templates: Array.from(s2SelectedTemplates),
-          uploaded_references: s2UploadedRefs,
-          use_live_gemini: true
-        })
-      });
+      let parsedData;
+      try {
+        const res = await fetch('/api/asset_studio', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            prompt: fullPrompt,
+            ad_format: s2SelectedFormat,
+            brand_guideline: s2SelectedGuideline,
+            language: s2SelectedLanguage,
+            selected_templates: Array.from(s2SelectedTemplates),
+            uploaded_references: s2UploadedRefs,
+            use_live_gemini: true
+          })
+        });
+        parsedData = await res.json();
+        if (!res.ok || parsedData.error) {
+          throw new Error(parsedData.error || `HTTP ${res.status}`);
+        }
+      } catch (err) {
+        console.error('Remix POST /api/asset_studio failed:', err);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = prevLabel || 'Modify with Gemini ↑';
+        }
+        return;
+      }
       const prevVersions = (assetStudioData && assetStudioData.versions) ? assetStudioData.versions.slice() : [];
-      assetStudioData = await res.json();
+      assetStudioData = parsedData;
+      updateBackendStatusBadge(assetStudioData);
       const newVerNum = prevVersions.length + 1;
       prevVersions.unshift({
         version_id: `v${newVerNum}.0`,
-        label: `v${newVerNum}.0 — Live Imagen 3 & Gemini Remix (${assetStudioData.model_used})`,
+        label: `v${newVerNum}.0 — Remix (${assetStudioData.model_used})`,
         flags_badge: '0 Flags · Aligned',
         timestamp: 'Just now',
-        author: 'Creative Asset Studio (Live Imagen 3 + ComplianceReviewAgent)',
-        notes: `Live Gemini & Imagen remix for: "${modInstruction}". Generated new image and copy via ${assetStudioData.model_used}.`
+        author: 'Creative Asset Studio (ComplianceReviewAgent)',
+        notes: `Asset remix for: "${modInstruction}". Processed via ${assetStudioData.model_used}.`
       });
       assetStudioData.versions = prevVersions;
       if (assetStudioData.variants && assetStudioData.variants[s2SelectedVariantIdx]) {
@@ -5485,6 +5925,20 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function openUploadAssetsModal() {
       const m = document.getElementById('uploadAssetsModal');
+      if (assetStudioData) {
+        const bgSel = document.getElementById('modalBrandGuidelineSelect');
+        if (bgSel && !bgSel.options.length) {
+          bgSel.innerHTML = (assetStudioData.brand_guidelines || [])
+            .map(g => `<option value="${escapeHtml(g.name)}" ${g.name === s2SelectedGuideline ? 'selected' : ''}>${escapeHtml(g.name)}</option>`)
+            .join('');
+        }
+        const langSel = document.getElementById('modalLanguageSelect');
+        if (langSel && !langSel.options.length) {
+          langSel.innerHTML = (assetStudioData.supported_languages || ['English (US)'])
+            .map(l => `<option value="${escapeHtml(l)}" ${l === s2SelectedLanguage ? 'selected' : ''}>${escapeHtml(l)}</option>`)
+            .join('');
+        }
+      }
       if (m) m.style.display = 'flex';
     }
 
@@ -5600,12 +6054,13 @@ HTML_PAGE = """<!DOCTYPE html>
 
             <div style="background:#fff;border:1.5px solid #a8c7fa;border-radius:20px;padding:16px 20px;box-shadow:0 4px 16px rgba(11,87,208,0.06);">
               <div style="font-size:12px;color:#0b57d0;font-weight:600;margin-bottom:8px;">Quick Start with Creative Asset Studio Agent</div>
-              <div style="display:flex;gap:10px;align-items:center;">
+              <form onsubmit="event.preventDefault(); runLiveAssetStudio();" style="display:flex;gap:10px;align-items:center;">
                 <input id="s2QuickPromptInput" type="text" value="${d.prompt.replace(/"/g, '&quot;')}" style="flex:1;border:1px solid #dadce0;border-radius:99px;padding:10px 16px;font-size:13.5px;outline:none;" />
-                <button type="button" onclick="runLiveAssetStudio()" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:10px 20px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;">
+                <button id="s2QuickSubmitBtn" type="submit" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:10px 20px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;">
                   Generate via Gemini ↑
                 </button>
-              </div>
+              </form>
+              <div id="s2LiveStatusBanner" style="display:none;margin-top:10px;background:#f0f4f9;border-radius:10px;padding:8px 12px;font-size:12px;color:#0b57d0;align-items:center;gap:8px;"></div>
             </div>
           </div>
         `;
@@ -5744,7 +6199,7 @@ HTML_PAGE = """<!DOCTYPE html>
                   </a>
                 </div>
 
-                <textarea id="s2PromptTextarea" rows="3" style="width:100%;border:1px solid #dadce0;border-radius:14px;padding:12px 14px;font-family:inherit;font-size:14.5px;line-height:1.5;color:#1f1f1f;outline:none;resize:vertical;">${d.prompt}</textarea>
+                <textarea id="s2PromptTextarea" rows="3" onkeydown="if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); runLiveAssetStudio(); }" style="width:100%;border:1px solid #dadce0;border-radius:14px;padding:12px 14px;font-family:inherit;font-size:14.5px;line-height:1.5;color:#1f1f1f;outline:none;resize:vertical;">${escapeHtml(d.prompt)}</textarea>
 
                 <!-- Highlighted Inline Constraint Chips -->
                 <div style="display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 14px 0;font-size:12px;">
@@ -5790,7 +6245,7 @@ HTML_PAGE = """<!DOCTYPE html>
                       <input type="checkbox" id="s2LiveGeminiToggle" checked />
                       Live Gemini Backend
                     </label>
-                    <button type="button" onclick="runLiveAssetStudio()" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:9px 20px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;">
+                    <button id="s2DraftSubmitBtn" type="button" onclick="runLiveAssetStudio()" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:9px 20px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;">
                       Generate Assets with Gemini
                       <span class="material-icons-outlined" style="font-size:17px;">arrow_upward</span>
                     </button>
@@ -5869,10 +6324,15 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
 
                 <div style="background:#f8fafd;border:1px solid #d3e3fd;border-radius:16px;padding:14px;">
-                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
                     <span style="font-size:12.5px;font-weight:600;color:#0b57d0;">Creative Asset Studio Agent</span>
-                    <span style="font-size:10.5px;background:#e6f4ea;color:#137333;padding:2px 8px;border-radius:99px;font-weight:600;">${d.model_used}</span>
+                    <span style="font-size:10.5px;${d.live_gemini_used ? 'background:#e6f4ea;color:#137333;' : (d.backend_mode === 'live_gemini_error' ? 'background:#fce8e6;color:#c5221f;' : 'background:#fef7e0;color:#b06000;')}padding:2px 8px;border-radius:99px;font-weight:600;">${escapeHtml(d.model_used)}</span>
                   </div>
+                  ${!d.live_gemini_used && d.backend_notice ? `
+                    <div style="font-size:11px;line-height:1.4;margin-bottom:8px;padding:6px 8px;border-radius:8px;${d.backend_mode === 'live_gemini_error' ? 'background:#fce8e6;color:#c5221f;border:1px solid #f28b82;' : 'background:#fef7e0;color:#8a4b00;border:1px solid #fde293;'}">
+                      ${escapeHtml(d.backend_notice)}
+                    </div>
+                  ` : ''}
                   <div style="font-size:11px;font-family:'Roboto Mono',monospace;color:#0b57d0;margin-bottom:8px;">
                     ${d.subagent} → ${d.expanded_count} A2UI v0.9 nodes
                   </div>
@@ -5902,12 +6362,12 @@ HTML_PAGE = """<!DOCTYPE html>
               </div>
 
               <div style="padding-top:12px;border-top:1px solid var(--border);">
-                <div style="display:flex;gap:6px;">
+                <form onsubmit="event.preventDefault(); const el=document.getElementById('s2VariantChatInput'); if(el && el.value.trim()) runLiveAssetStudio(el.value.trim());" style="display:flex;gap:6px;">
                   <input id="s2VariantChatInput" type="text" placeholder="Ask Creative Asset Studio to generate another campaign or product..." style="flex:1;border:1px solid #dadce0;border-radius:99px;padding:8px 12px;font-size:12.5px;outline:none;" />
-                  <button type="button" onclick="const el=document.getElementById('s2VariantChatInput'); if(el && el.value.trim()) runLiveAssetStudio(el.value.trim());" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer;">
+                  <button id="s2VariantSubmitBtn" type="submit" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer;">
                     Send ↑
                   </button>
-                </div>
+                </form>
               </div>
             </div>
 
@@ -6132,13 +6592,13 @@ HTML_PAGE = """<!DOCTYPE html>
             </div>
 
             <!-- Bottom "Modify this asset" Live Gemini Remix Bar (Screenshot 2.6) -->
-            <div style="background:#fff;border:1.5px solid #a8c7fa;border-radius:99px;padding:8px 12px 8px 18px;display:flex;align-items:center;gap:10px;box-shadow:0 4px 14px rgba(11,87,208,0.06);">
+            <form onsubmit="event.preventDefault(); remixAssetWithLiveGemini();" style="background:#fff;border:1.5px solid #a8c7fa;border-radius:99px;padding:8px 12px 8px 18px;display:flex;align-items:center;gap:10px;box-shadow:0 4px 14px rgba(11,87,208,0.06);">
               <span class="material-icons-outlined" style="color:#0b57d0;font-size:20px;">auto_fix_high</span>
               <input id="s2ModifyAssetInput" type="text" value="Modify this asset: Replace red text overlay with Dark Gray #202124, clear safe-zone clutter, and restore the Google 4-color G emblem" style="flex:1;border:none;font-size:13px;outline:none;color:#1f1f1f;" />
-              <button type="button" id="s2ModifyWithGeminiBtn" onclick="remixAssetWithLiveGemini()" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:8px 18px;font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;">
+              <button type="submit" id="s2ModifyWithGeminiBtn" style="background:var(--primary);color:#fff;border:none;border-radius:99px;padding:8px 18px;font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;">
                 Modify with Gemini ↑
               </button>
-            </div>
+            </form>
           </div>
 
           <!-- Right 3-Tab Inspector (Compliance | Versions | Details) -->
@@ -6294,56 +6754,89 @@ class InteractiveDemoHandler(http.server.BaseHTTPRequestHandler):
   def do_POST(self) -> None:  # pylint: disable=invalid-name
     """Handles interactive chat turns and inbound A2UI user actions."""
     if self.path.startswith("/api/chat"):
-      content_len = int(self.headers.get("Content-Length", "0"))
-      raw_body = self.rfile.read(content_len).decode("utf-8")
-      req_json = json.loads(raw_body) if raw_body else {}
-      prompt = req_json.get(
-          "prompt", "Tell me more about the trend Lego Dragon Ball Shenron Set"
-      )
-      profile = req_json.get("profile")
-      use_remote = bool(req_json.get("use_remote_stream_assist", False))
-      use_live_gemini = bool(req_json.get("use_live_gemini", True))
-      a2ui_action = req_json.get("a2ui_action")
+      started_at = time.monotonic()
+      try:
+        content_len = int(self.headers.get("Content-Length", "0"))
+        raw_body = self.rfile.read(content_len).decode("utf-8")
+        req_json = json.loads(raw_body) if raw_body else {}
+        prompt = req_json.get(
+            "prompt",
+            "Tell me more about the trend Lego Dragon Ball Shenron Set",
+        )
+        profile = req_json.get("profile")
+        use_remote = bool(req_json.get("use_remote_stream_assist", False))
+        use_live_gemini = bool(req_json.get("use_live_gemini", True))
+        a2ui_action = req_json.get("a2ui_action")
 
-      result = asyncio.run(
-          process_campaign_prompt(
-              prompt=prompt,
-              current_profile=profile,
-              use_remote_stream_assist=use_remote,
-              use_live_gemini=use_live_gemini,
-              a2ui_action=a2ui_action,
-              ground_resources=True,
-          )
-      )
-      body = json.dumps(result).encode("utf-8")
-      self._send_bytes(200, "application/json; charset=utf-8", body)
+        result = asyncio.run(
+            process_campaign_prompt(
+                prompt=prompt,
+                current_profile=profile,
+                use_remote_stream_assist=use_remote,
+                use_live_gemini=use_live_gemini,
+                a2ui_action=a2ui_action,
+                ground_resources=True,
+            )
+        )
+        elapsed_s = time.monotonic() - started_at
+        print(
+            f"[POST /api/chat] prompt={prompt[:80]!r}"
+            f" live_req={use_live_gemini} mode={result.get('backend_mode')}"
+            f" macro={result.get('active_macro')}"
+            f" trend={result.get('profile', {}).get('trend_name', '')!r}"
+            f" ({elapsed_s:.2f}s)",
+            flush=True,
+        )
+        body = json.dumps(result).encode("utf-8")
+        self._send_bytes(200, "application/json; charset=utf-8", body)
+      except Exception as err:  # pylint: disable=broad-exception-caught
+        print(f"[POST /api/chat] ERROR: {err}", flush=True)
+        body = json.dumps({"error": str(err)}).encode("utf-8")
+        self._send_bytes(500, "application/json; charset=utf-8", body)
       return
 
     if self.path.startswith("/api/asset_studio"):
-      content_len = int(self.headers.get("Content-Length", "0"))
-      raw_body = self.rfile.read(content_len).decode("utf-8")
-      req_json = json.loads(raw_body) if raw_body else {}
-      result = asyncio.run(
-          process_asset_studio_prompt(
-              prompt=req_json.get(
-                  "prompt",
-                  (
-                      "Generate a set of assets for a Demand Gen single image"
-                      " ad to promote Labubu 2027 Launch for Ads following the"
-                      " Brand Guidelines and using the selected Templates and"
-                      " References."
-                  ),
-              ),
-              ad_format=req_json.get("ad_format", "Demand Gen (single image)"),
-              brand_guideline=req_json.get("brand_guideline", "Ads"),
-              language=req_json.get("language", "English (US)"),
-              selected_templates=req_json.get("selected_templates"),
-              uploaded_references=req_json.get("uploaded_references"),
-              use_live_gemini=bool(req_json.get("use_live_gemini", True)),
-          )
-      )
-      body = json.dumps(result).encode("utf-8")
-      self._send_bytes(200, "application/json; charset=utf-8", body)
+      started_at = time.monotonic()
+      try:
+        content_len = int(self.headers.get("Content-Length", "0"))
+        raw_body = self.rfile.read(content_len).decode("utf-8")
+        req_json = json.loads(raw_body) if raw_body else {}
+        prompt = req_json.get(
+            "prompt",
+            (
+                "Generate a set of assets for a Demand Gen single image"
+                " ad to promote Labubu 2027 Launch for Ads following the"
+                " Brand Guidelines and using the selected Templates and"
+                " References."
+            ),
+        )
+        use_live_gemini = bool(req_json.get("use_live_gemini", True))
+        result = asyncio.run(
+            process_asset_studio_prompt(
+                prompt=prompt,
+                ad_format=req_json.get(
+                    "ad_format", "Demand Gen (single image)"
+                ),
+                brand_guideline=req_json.get("brand_guideline", "Ads"),
+                language=req_json.get("language", "English (US)"),
+                selected_templates=req_json.get("selected_templates"),
+                uploaded_references=req_json.get("uploaded_references"),
+                use_live_gemini=use_live_gemini,
+            )
+        )
+        elapsed_s = time.monotonic() - started_at
+        print(
+            f"[POST /api/asset_studio] prompt={prompt[:80]!r}"
+            f" live_req={use_live_gemini} mode={result.get('backend_mode')}"
+            f" subject={result.get('subject', '')!r} ({elapsed_s:.2f}s)",
+            flush=True,
+        )
+        body = json.dumps(result).encode("utf-8")
+        self._send_bytes(200, "application/json; charset=utf-8", body)
+      except Exception as err:  # pylint: disable=broad-exception-caught
+        print(f"[POST /api/asset_studio] ERROR: {err}", flush=True)
+        body = json.dumps({"error": str(err)}).encode("utf-8")
+        self._send_bytes(500, "application/json; charset=utf-8", body)
       return
 
     self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
@@ -6401,6 +6894,7 @@ def main() -> None:
   )
   args = parser.parse_args()
 
+  backend_status = get_genai_backend_status()
   _CACHED_INITIAL_PAYLOAD_BYTES = _build_initial_payload_bytes(
       ground_resources=False, use_live_s2=False
   )
@@ -6409,7 +6903,13 @@ def main() -> None:
     with ReusableTCPServer(("::", args.port), InteractiveDemoHandler) as server:
       print(
           "Serving Campaign Studio A2UI v0.9 Macro Interactive Demo on"
-          f" http://[::]:{args.port} (dual-stack IPv6/IPv4)",
+          f" http://localhost:{args.port} (dual-stack IPv6/IPv4"
+          f" [::]:{args.port})",
+          flush=True,
+      )
+      print(
+          f"Backend Mode: {backend_status['label']} —"
+          f" {backend_status['detail']}",
           flush=True,
       )
       server.serve_forever()
@@ -6424,7 +6924,12 @@ def main() -> None:
     ) as server:
       print(
           "Serving Campaign Studio A2UI v0.9 Macro Interactive Demo on"
-          f" http://0.0.0.0:{args.port}",
+          f" http://localhost:{args.port} (IPv4 0.0.0.0:{args.port})",
+          flush=True,
+      )
+      print(
+          f"Backend Mode: {backend_status['label']} —"
+          f" {backend_status['detail']}",
           flush=True,
       )
       server.serve_forever()

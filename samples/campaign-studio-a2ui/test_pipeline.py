@@ -535,18 +535,21 @@ def test_interactive_demo_http_endpoints() -> None:
       assert resp.status == 200
       html_body = resp.read().decode("utf-8")
       assert "Campaign Studio" in html_body
+      assert "function renderSixTabCampaignStudio(" in html_body
+      assert "backendStatusBadge" in html_body
 
     with urllib.request.urlopen(f"{base_url}/api/payload", timeout=10) as resp:
       assert resp.status == 200
       payload = json.loads(resp.read().decode("utf-8"))
       assert payload["active_macro"] == "TrendExplanationCanvas"
+      assert "backend_mode" in payload
       assert "asset_studio_bundle" in payload
 
     chat_req = urllib.request.Request(
         f"{base_url}/api/chat",
         data=json.dumps({
             "prompt": "Analyze the Matcha Espresso Tonic trend",
-            "use_live_gemini": False,
+            "use_live_gemini": True,
         }).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -555,7 +558,29 @@ def test_interactive_demo_http_endpoints() -> None:
       assert resp.status == 200
       chat_data = json.loads(resp.read().decode("utf-8"))
       assert chat_data["active_macro"] == "TrendExplanationCanvas"
+      assert chat_data["profile"]["trend_name"] == "Matcha Espresso Tonic"
+      assert chat_data["backend_mode"] in (
+          "demo_fallback",
+          "live_gemini",
+          "live_gemini_error",
+      )
+      assert chat_data["backend_notice"]
       validate_a2ui_payload(chat_data["expanded_payload"])
+
+    brief_req = urllib.request.Request(
+        f"{base_url}/api/chat",
+        data=json.dumps({
+            "prompt": "Draft a campaign brief for Matcha Espresso Tonic",
+            "use_live_gemini": False,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(brief_req, timeout=15) as resp:
+      assert resp.status == 200
+      brief_data = json.loads(resp.read().decode("utf-8"))
+      assert brief_data["active_macro"] == "CreativeBriefCard"
+      validate_a2ui_payload(brief_data["expanded_payload"])
 
     s2_req = urllib.request.Request(
         f"{base_url}/api/asset_studio",
@@ -578,6 +603,30 @@ def test_interactive_demo_http_endpoints() -> None:
       assert len(s2_data["variants"]) == 10
       assert len(s2_data["compliance_checks"]) == 12
       validate_a2ui_payload(s2_data["expanded_payload"])
+
+    s2_custom_req = urllib.request.Request(
+        f"{base_url}/api/asset_studio",
+        data=json.dumps({
+            "prompt": "Generate Demand Gen ads for Matcha Espresso Tonic",
+            "ad_format": "Demand Gen (single image)",
+            "brand_guideline": "Ads",
+            "language": "English (US)",
+            "use_live_gemini": True,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(s2_custom_req, timeout=15) as resp:
+      assert resp.status == 200
+      s2_custom = json.loads(resp.read().decode("utf-8"))
+      assert s2_custom["active_macro"] == "AssetStudioCanvas"
+      assert s2_custom["subject"] == "Matcha Espresso Tonic"
+      assert s2_custom["backend_mode"] in (
+          "demo_fallback",
+          "live_gemini",
+          "live_gemini_error",
+      )
+      validate_a2ui_payload(s2_custom["expanded_payload"])
   finally:
     server.shutdown()
     server.server_close()

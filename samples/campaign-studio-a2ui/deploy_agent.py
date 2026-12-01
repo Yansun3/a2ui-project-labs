@@ -1197,6 +1197,46 @@ class A2aTaskBridge:
     }
 
 
+def get_genai_backend_status() -> dict[str, Any]:
+  """Returns whether live `google-genai` credentials are configured."""
+  api_key = (
+      os.environ.get("GEMINI_API_KEY", "").strip()
+      or os.environ.get("GOOGLE_API_KEY", "").strip()
+  )
+  project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+  location = os.environ.get("GOOGLE_CLOUD_LOCATION", "us-central1").strip()
+  if api_key:
+    return {
+        "configured": True,
+        "mode": "gemini_api_key",
+        "label": "Live Gemini API (GEMINI_API_KEY)",
+        "detail": (
+            "Calling live Gemini / Imagen models via google-genai SDK using"
+            " GEMINI_API_KEY."
+        ),
+    }
+  if project_id:
+    return {
+        "configured": True,
+        "mode": "vertex_ai",
+        "label": f"Live Vertex AI ({project_id} · {location})",
+        "detail": (
+            "Calling live Gemini / Imagen models via Vertex AI project"
+            f" '{project_id}' ({location})."
+        ),
+    }
+  return {
+      "configured": False,
+      "mode": "demo_fallback",
+      "label": "Local Demo Mode (no API key set)",
+      "detail": (
+          "Running with deterministic local demo fallback because neither"
+          " GEMINI_API_KEY nor GOOGLE_CLOUD_PROJECT is exported. Export"
+          " GEMINI_API_KEY to enable live Gemini 2.5 & Imagen 3."
+      ),
+  }
+
+
 def get_genai_client() -> genai.Client | None:
   """Initializes a public `google-genai` Client from API key or Vertex AI ADC."""
   api_key = (
@@ -1629,7 +1669,6 @@ def _fetch_web_articles_sync(
 
 
 _GROUNDED_RESOURCES_CACHE: dict[str, dict[str, list[dict[str, Any]]]] = {}
-_CREATIVE_RESPONSE_CACHE: dict[str, dict[str, Any]] = {}
 
 
 async def fetch_real_web_articles_via_google_search(
@@ -1918,17 +1957,24 @@ async def generate_creative_with_gemini(
     current_profile: Mapping[str, Any] | None = None,
     subagent_route: str = "MarketingOrchestrator",
     active_macro: str = "TrendExplanationCanvas",
-    timeout_sec: float = 12.0,
+    timeout_sec: float = 25.0,
 ) -> dict[str, Any] | None:
-  """Generates bespoke Trend & Campaign Studio intelligence via `google-genai`."""
+  """Generates fresh Trend & Campaign Studio intelligence via `google-genai`.
+
+  Args:
+    prompt: Free-text user request or trend query.
+    current_profile: Optional active campaign profile for continuity.
+    subagent_route: Routed ADK sub-agent label.
+    active_macro: Target A2UI v0.9 macro name.
+    timeout_sec: Per-model timeout in seconds.
+
+  Returns:
+    Dictionary with `profile`, `model_used`, `thought_summary`, and `reply` on
+    success; `{"error": ...}` if credentials are configured but all model
+    attempts failed; or `None` when no `GEMINI_API_KEY`/`GOOGLE_CLOUD_PROJECT`
+    is configured.
+  """
   grounding_query = _derive_grounding_query(prompt, current_profile)
-  cache_key = (
-      f"{re.sub(r'\\s+', ' ', prompt.strip().lower())}||"
-      f"{active_macro}||{subagent_route}"
-  )
-  cached_resp = _CREATIVE_RESPONSE_CACHE.get(cache_key)
-  if cached_resp is not None:
-    return copy.deepcopy(cached_resp)
 
   client = get_genai_client()
   if client is None:
@@ -1956,101 +2002,117 @@ async def generate_creative_with_gemini(
         )
     )
 
+  nonce = uuid.uuid4().hex[:6]
   user_message = (
+      f"Turn ID: {nonce}\n"
       f"Active Agent Route: {subagent_route} (Target A2UI Macro:"
       f" {active_macro})\nUser Request: {prompt}\n{context_snippet}\n\n"
       "Synthesize a complete, culturally specific Trend Deep-Dive & Campaign"
       " Studio JSON object tailored specifically to the User Request."
   )
 
+  last_error = "No candidate Gemini model returned a valid JSON payload."
   for candidate_model in GEMINI_MODEL_CASCADE:
-    try:
-      config = types.GenerateContentConfig(
-          system_instruction=_CREATIVE_GENERATION_SYSTEM_PROMPT,
-          temperature=0.7,
-          response_mime_type="application/json",
-          thinking_config=types.ThinkingConfig(
-              include_thoughts=True,
-              thinking_budget=512,
-          ),
-      )
-      model_response = await asyncio.wait_for(
-          client.aio.models.generate_content(
-              model=candidate_model,
-              contents=user_message,
-              config=config,
-          ),
-          timeout=timeout_sec,
-      )
-
-      thoughts: list[str] = []
-      text_chunks: list[str] = []
-      if model_response.candidates and model_response.candidates[0].content:
-        for part in model_response.candidates[0].content.parts or []:
-          part_text = getattr(part, "text", None)
-          if not part_text:
-            continue
-          if getattr(part, "thought", False):
-            thoughts.append(part_text.strip())
-          else:
-            text_chunks.append(part_text)
-
-      raw_output = "".join(text_chunks).strip()
-      if not raw_output:
-        continue
-
-      cleaned = (
-          re.sub(r"^```(?:json)?\s*", "", raw_output)
-          .strip()
-          .removesuffix("```")
-          .strip()
-      )
-      parsed_profile = json.loads(cleaned)
-      if not isinstance(parsed_profile, dict) or not (
-          parsed_profile.get("trend_name")
-          or parsed_profile.get("campaign_title")
-      ):
-        continue
-
-      grounded_resources = await grounding_task
-      if not grounded_resources["youtube_videos"] and parsed_profile.get(
-          "trend_name"
-      ):
-        grounded_resources = await fetch_real_grounded_trend_resources(
-            str(parsed_profile["trend_name"])
+    configs_to_try = [
+        types.GenerateContentConfig(
+            system_instruction=_CREATIVE_GENERATION_SYSTEM_PROMPT,
+            temperature=0.7,
+            response_mime_type="application/json",
+            thinking_config=types.ThinkingConfig(
+                include_thoughts=True,
+                thinking_budget=512,
+            ),
+        ),
+        types.GenerateContentConfig(
+            system_instruction=_CREATIVE_GENERATION_SYSTEM_PROMPT,
+            temperature=0.7,
+            response_mime_type="application/json",
+        ),
+    ]
+    for config in configs_to_try:
+      try:
+        model_response = await asyncio.wait_for(
+            client.aio.models.generate_content(
+                model=candidate_model,
+                contents=user_message,
+                config=config,
+            ),
+            timeout=timeout_sec,
         )
 
-      parsed_profile = apply_grounded_resources_to_profile(
-          parsed_profile, grounded_resources
-      )
-      if parsed_profile.get("executive_summary") and not parsed_profile.get(
-          "summary"
-      ):
-        parsed_profile["summary"] = parsed_profile["executive_summary"]
+        thoughts: list[str] = []
+        text_chunks: list[str] = []
+        if model_response.candidates and model_response.candidates[0].content:
+          for part in model_response.candidates[0].content.parts or []:
+            part_text = getattr(part, "text", None)
+            if not part_text:
+              continue
+            if getattr(part, "thought", False):
+              thoughts.append(part_text.strip())
+            else:
+              text_chunks.append(part_text)
 
-      thought_summary = (
-          "\n".join(t for t in thoughts if t)
-          or str(parsed_profile.get("thought_summary", "")).strip()
-      )
-      result_payload = {
-          "profile": parsed_profile,
-          "model_used": f"{candidate_model} (google-genai SDK)",
-          "thought_summary": thought_summary,
-          "reply": parsed_profile.get("executive_summary", ""),
-      }
-      _CREATIVE_RESPONSE_CACHE[cache_key] = copy.deepcopy(result_payload)
-      return result_payload
-    except Exception as err:  # pylint: disable=broad-exception-caught
-      logger.warning(
-          "Gemini model %s call failed or timed out: %s; trying next...",
-          candidate_model,
-          err,
-      )
-      continue
+        raw_output = "".join(text_chunks).strip()
+        if not raw_output:
+          last_error = f"{candidate_model} returned an empty response."
+          continue
+
+        cleaned = (
+            re.sub(r"^```(?:json)?\s*", "", raw_output)
+            .strip()
+            .removesuffix("```")
+            .strip()
+        )
+        parsed_profile = json.loads(cleaned)
+        if not isinstance(parsed_profile, dict) or not (
+            parsed_profile.get("trend_name")
+            or parsed_profile.get("campaign_title")
+        ):
+          last_error = (
+              f"{candidate_model} JSON missing trend_name/campaign_title."
+          )
+          continue
+
+        grounded_resources = await grounding_task
+        if not grounded_resources["youtube_videos"] and parsed_profile.get(
+            "trend_name"
+        ):
+          grounded_resources = await fetch_real_grounded_trend_resources(
+              str(parsed_profile["trend_name"])
+          )
+
+        parsed_profile = apply_grounded_resources_to_profile(
+            parsed_profile, grounded_resources
+        )
+        if parsed_profile.get("executive_summary") and not parsed_profile.get(
+            "summary"
+        ):
+          parsed_profile["summary"] = parsed_profile["executive_summary"]
+
+        thought_summary = (
+            "\n".join(t for t in thoughts if t)
+            or str(parsed_profile.get("thought_summary", "")).strip()
+        )
+        return {
+            "profile": parsed_profile,
+            "model_used": f"{candidate_model} (google-genai SDK · Live)",
+            "thought_summary": thought_summary,
+            "reply": parsed_profile.get("executive_summary", ""),
+        }
+      except Exception as err:  # pylint: disable=broad-exception-caught
+        last_error = (
+            f"{candidate_model}: {type(err).__name__}: {str(err)[:180]}"
+        )
+        logger.warning(
+            "Gemini model %s call failed or timed out: %s; trying fallback...",
+            candidate_model,
+            err,
+        )
+        continue
 
   if not grounding_task.done():
     grounding_task.cancel()
-  return None
+  return {"error": last_error}
 
 
 # ---------------------------------------------------------------------------
@@ -2514,7 +2576,7 @@ def _resolve_grounded_visual_reference(
 async def generate_live_image_with_imagen(
     prompt: str,
     brand_guideline: str = "Ads",
-    timeout_sec: float = 9.5,
+    timeout_sec: float = 18.0,
     grounded_resources: Mapping[str, Any] | None = None,
 ) -> tuple[str | None, str | None]:
   """Calls public Imagen 3 (`imagen-3.0-generate-002`) via `google-genai` when configured."""
@@ -2553,7 +2615,7 @@ async def generate_live_image_with_imagen(
             b64_str = base64.b64encode(bytes(raw_bytes)).decode("ascii")
             return (
                 f"data:image/jpeg;base64,{b64_str}",
-                f"{model_name} (google-genai SDK)",
+                f"{model_name} (google-genai SDK · Live)",
             )
       except Exception as err:  # pylint: disable=broad-exception-caught
         logger.warning("Imagen %s notice: %s", model_name, err)
@@ -2561,16 +2623,17 @@ async def generate_live_image_with_imagen(
 
   return (
       g_ref["primary_data_url"],
-      f"{DEFAULT_IMAGEN_MODEL} (Grounded Studio Reference)",
+      "Local Studio Reference Fallback",
   )
 
 
 async def generate_live_video_with_veo(
     prompt: str,
     brand_guideline: str = "Ads",
-    timeout_sec: float = 8.0,
+    timeout_sec: float = 12.0,
     grounded_resources: Mapping[str, Any] | None = None,
     hero_image_url: str | None = None,
+    use_live_gemini: bool = True,
 ) -> dict[str, Any]:
   """Synthesizes a 3-scene motion ad stream conditioned on grounded product frames."""
   bg_info = GROUNDED_BRAND_GUIDELINES.get(
@@ -2589,7 +2652,8 @@ async def generate_live_video_with_veo(
       f"Scene 3: Discover {prompt[:32]} on Google {brand_guideline}"
   )
 
-  client = get_genai_client()
+  live_captions_used = False
+  client = get_genai_client() if use_live_gemini else None
   if client is not None:
     try:
       dir_sys = (
@@ -2632,6 +2696,7 @@ async def generate_live_video_with_veo(
           scene_3_caption = str(parsed_dir.get("scene_3") or scene_3_caption)[
               :54
           ]
+          live_captions_used = True
     except Exception as err:  # pylint: disable=broad-exception-caught
       logger.warning("Veo storyboard caption notice: %s", err)
 
@@ -2692,11 +2757,15 @@ async def generate_live_video_with_veo(
   </g>
 </svg>"""
   b64_str = base64.b64encode(animated_svg.encode("utf-8")).decode("ascii")
+  if live_captions_used:
+    video_model_used = (
+        f"{DEFAULT_VEO_VIDEO_MODEL} (Live Gemini Storyboard + Keyframe Motion)"
+    )
+  else:
+    video_model_used = "Local Keyframe Motion Storyboard (Demo Fallback)"
   return {
       "animated_svg_url": f"data:image/svg+xml;base64,{b64_str}",
-      "video_model_used": (
-          f"{DEFAULT_VEO_VIDEO_MODEL} (Grounded Keyframe Motion)"
-      ),
+      "video_model_used": video_model_used,
   }
 
 
@@ -2800,7 +2869,7 @@ async def generate_asset_studio_with_gemini(
     ad_format: str = "Demand Gen (single image)",
     brand_guideline: str = "Ads",
     language: str = "English (US)",
-    timeout_sec: float = 11.0,
+    timeout_sec: float = 25.0,
 ) -> dict[str, Any] | None:
   """Orchestrates Imagen 3, Veo 2, Gemini text copy, and 12 compliance checks."""
   client = get_genai_client()
@@ -2816,7 +2885,7 @@ async def generate_asset_studio_with_gemini(
       generate_live_image_with_imagen(
           prompt=prompt,
           brand_guideline=brand_guideline,
-          timeout_sec=timeout_sec,
+          timeout_sec=min(timeout_sec, 18.0),
           grounded_resources=grounded_resources,
       )
   )
@@ -2826,7 +2895,7 @@ async def generate_asset_studio_with_gemini(
           ad_format=ad_format,
           brand_guideline=brand_guideline,
           language=language,
-          timeout_sec=timeout_sec,
+          timeout_sec=min(timeout_sec, 18.0),
           grounded_resources=grounded_resources,
       )
   )
@@ -2846,6 +2915,7 @@ async def generate_asset_studio_with_gemini(
       " and visual reasoning."
   )
 
+  last_error = "No candidate Gemini model returned valid Asset Studio JSON."
   for candidate_model in GEMINI_MODEL_CASCADE:
     try:
       resp = await asyncio.wait_for(
@@ -2862,6 +2932,7 @@ async def generate_asset_studio_with_gemini(
       )
       raw_output = (resp.text or "").strip()
       if not raw_output:
+        last_error = f"{candidate_model} returned an empty response."
         continue
       cleaned = (
           re.sub(r"^```(?:json)?\s*", "", raw_output)
@@ -2871,6 +2942,7 @@ async def generate_asset_studio_with_gemini(
       )
       parsed = json.loads(cleaned)
       if not isinstance(parsed, dict) or not parsed.get("headline"):
+        last_error = f"{candidate_model} JSON missing headline."
         continue
 
       (gen_img_url, gen_img_model), live_compliance_checks = (
@@ -2879,15 +2951,16 @@ async def generate_asset_studio_with_gemini(
       video_res = await generate_live_video_with_veo(
           prompt=prompt,
           brand_guideline=brand_guideline,
-          timeout_sec=timeout_sec,
+          timeout_sec=min(timeout_sec, 12.0),
           grounded_resources=grounded_resources,
           hero_image_url=gen_img_url,
+          use_live_gemini=True,
       )
       vid_model = (video_res or {}).get(
           "video_model_used"
       ) or DEFAULT_VEO_VIDEO_MODEL
       model_label = (
-          f"Text & Compliance: {candidate_model} · Image:"
+          f"Text & Compliance: {candidate_model} (Live) · Image:"
           f" {gen_img_model or DEFAULT_IMAGEN_MODEL} · Video: {vid_model}"
       )
       return {
@@ -2903,6 +2976,7 @@ async def generate_asset_studio_with_gemini(
           "model_used": model_label,
       }
     except Exception as err:  # pylint: disable=broad-exception-caught
+      last_error = f"{candidate_model}: {type(err).__name__}: {str(err)[:180]}"
       logger.warning(
           "AssetStudio %s failed: %s; trying next.", candidate_model, err
       )
@@ -2911,7 +2985,7 @@ async def generate_asset_studio_with_gemini(
   for task in (image_task, compliance_task):
     if not task.done():
       task.cancel()
-  return None
+  return {"error": last_error}
 
 
 # ---------------------------------------------------------------------------
