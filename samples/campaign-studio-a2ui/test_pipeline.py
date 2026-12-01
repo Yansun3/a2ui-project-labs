@@ -503,6 +503,47 @@ async def test_demo_scenario_2_asset_studio() -> None:
     ), f"Ungrounded compliance source URL: {chk['source_url']}"
 
 
+def test_model_catalog_and_cascade() -> None:
+  """Verifies latest Gemini, Imagen/Gemini Image, and Veo model selection."""
+  cascade = deploy_agent.resolve_model_cascade(
+      "gemini-4-custom-preview",
+      "GEMINI_MODEL",
+      deploy_agent.GEMINI_MODEL_CASCADE,
+  )
+  assert cascade[0] == "gemini-4-custom-preview"
+  assert "gemini-3.8-flash" in cascade
+  assert "gemini-2.5-flash" in cascade
+  assert len(cascade) == len(set(cascade))
+
+  catalog = deploy_agent.get_available_model_catalog()
+  gemini_ids = {item["id"] for item in catalog["gemini"]}
+  image_ids = {item["id"] for item in catalog["image"]}
+  veo_ids = {item["id"] for item in catalog["veo"]}
+  assert "gemini-3.8-flash" in gemini_ids
+  assert "gemini-4-hydrogen" in gemini_ids
+  assert "gemini-4-carbon" in gemini_ids
+  assert "gemini-3.1-flash-image" in image_ids
+  assert "gemini-3-pro-image" in image_ids
+  assert "imagen-4.0-generate-001" in image_ids
+  assert "veo-3.1-fast-generate-001" in veo_ids
+  assert "veo-3.1-generate-001" in veo_ids
+  assert catalog["defaults"]["gemini"]
+  assert catalog["defaults"]["image"]
+  assert catalog["defaults"]["veo"]
+
+  prev_env = os.environ.get("IMAGEN_MODEL")
+  try:
+    os.environ["IMAGEN_MODEL"] = "imagen-4.0-ultra-custom"
+    env_catalog = deploy_agent.get_available_model_catalog()
+    assert env_catalog["defaults"]["image"] == "imagen-4.0-ultra-custom"
+    assert env_catalog["image"][0]["id"] == "imagen-4.0-ultra-custom"
+  finally:
+    if prev_env is None:
+      os.environ.pop("IMAGEN_MODEL", None)
+    else:
+      os.environ["IMAGEN_MODEL"] = prev_env
+
+
 def test_deploy_dry_run_spec() -> None:
   """Verifies deploy_agent `--dry_run` manifest, AgentCard, and extra_packages."""
   spec = deploy_agent.build_deployment_spec(
@@ -511,6 +552,8 @@ def test_deploy_dry_run_spec() -> None:
       staging_bucket="gs://demo-project-staging",
   )
   assert spec["orchestrator_name"] == "MarketingOrchestrator"
+  assert spec["orchestrator_model"] == deploy_agent.DEFAULT_GEMINI_FLASH_MODEL
+  assert "default_models" in spec
   assert len(spec["subagents"]) == 6
   assert "TrendExplanationCanvas" in spec["registered_macros"]
   assert "AssetStudioCanvas" in spec["registered_macros"]
@@ -519,6 +562,14 @@ def test_deploy_dry_run_spec() -> None:
   assert "a2ui_macros.py" in spec["extra_packages"]
   if deploy_agent.HAVE_VERTEX_REASONING_ENGINE:
     assert spec["a2a_agent_ready"]
+
+  custom_spec = deploy_agent.build_deployment_spec(
+      project="demo-project",
+      location="us-central1",
+      staging_bucket="gs://demo-project-staging",
+      model="gemini-3.1-pro-preview",
+  )
+  assert custom_spec["orchestrator_model"] == "gemini-3.1-pro-preview"
 
 
 def test_interactive_demo_http_endpoints() -> None:
@@ -537,12 +588,20 @@ def test_interactive_demo_http_endpoints() -> None:
       assert "Campaign Studio" in html_body
       assert "function renderSixTabCampaignStudio(" in html_body
       assert "backendStatusBadge" in html_body
+      assert "exploreGeminiModelSelect" in html_body
+      assert "splitGeminiModelSelect" in html_body
+      assert "s2GeminiModelSelect" in html_body
+      assert "s2ImageModelSelect" in html_body
+      assert "s2VeoModelSelect" in html_body
+      assert "s2LiveVeoToggle" in html_body
 
     with urllib.request.urlopen(f"{base_url}/api/payload", timeout=10) as resp:
       assert resp.status == 200
       payload = json.loads(resp.read().decode("utf-8"))
       assert payload["active_macro"] == "TrendExplanationCanvas"
       assert "backend_mode" in payload
+      assert "model_catalog" in payload
+      assert "selected_models" in payload
       assert "asset_studio_bundle" in payload
 
     chat_req = urllib.request.Request(
@@ -550,6 +609,7 @@ def test_interactive_demo_http_endpoints() -> None:
         data=json.dumps({
             "prompt": "Analyze the Matcha Espresso Tonic trend",
             "use_live_gemini": True,
+            "gemini_model": "gemini-3.1-pro-preview",
         }).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -559,6 +619,8 @@ def test_interactive_demo_http_endpoints() -> None:
       chat_data = json.loads(resp.read().decode("utf-8"))
       assert chat_data["active_macro"] == "TrendExplanationCanvas"
       assert chat_data["profile"]["trend_name"] == "Matcha Espresso Tonic"
+      assert chat_data["selected_models"]["gemini"] == "gemini-3.1-pro-preview"
+      assert "model_catalog" in chat_data
       assert chat_data["backend_mode"] in (
           "demo_fallback",
           "live_gemini",
@@ -612,6 +674,10 @@ def test_interactive_demo_http_endpoints() -> None:
             "brand_guideline": "Ads",
             "language": "English (US)",
             "use_live_gemini": True,
+            "gemini_model": "gemini-3.1-pro-preview",
+            "image_model": "gemini-3-pro-image",
+            "veo_model": "veo-3.1-generate-001",
+            "enable_live_veo": False,
         }).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -621,6 +687,10 @@ def test_interactive_demo_http_endpoints() -> None:
       s2_custom = json.loads(resp.read().decode("utf-8"))
       assert s2_custom["active_macro"] == "AssetStudioCanvas"
       assert s2_custom["subject"] == "Matcha Espresso Tonic"
+      assert s2_custom["selected_models"]["gemini"] == "gemini-3.1-pro-preview"
+      assert s2_custom["selected_models"]["image"] == "gemini-3-pro-image"
+      assert s2_custom["selected_models"]["veo"] == "veo-3.1-generate-001"
+      assert "model_catalog" in s2_custom
       assert s2_custom["backend_mode"] in (
           "demo_fallback",
           "live_gemini",
@@ -640,6 +710,7 @@ def main() -> None:
   test_macro_conformance_behaviors()
   asyncio.run(test_demo_scenario_1_and_a2ui_integration())
   asyncio.run(test_demo_scenario_2_asset_studio())
+  test_model_catalog_and_cascade()
   test_deploy_dry_run_spec()
   test_interactive_demo_http_endpoints()
   print("\n=== All Scenario 1 & 2 and A2UI v0.9 Macro Tests Passed! ===")

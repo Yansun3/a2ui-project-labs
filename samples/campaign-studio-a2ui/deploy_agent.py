@@ -75,20 +75,197 @@ logging.basicConfig(
 )
 logger = logging.getLogger("MarketingMultiAgentDeployment")
 
-# Public Gemini, Imagen & Veo Model Configuration Constants
-DEFAULT_GEMINI_FLASH_MODEL = "gemini-2.5-flash"
-DEFAULT_GEMINI_PRO_MODEL = "gemini-2.5-pro"
-DEFAULT_IMAGEN_MODEL = "imagen-3.0-generate-002"
-DEFAULT_VEO_VIDEO_MODEL = "veo-2.0-generate-001"
-GEMINI_MODEL_CASCADE: tuple[str, ...] = (
+
+def _ordered_unique(items: Sequence[str]) -> tuple[str, ...]:
+  """Returns non-empty strings deduplicated while preserving order."""
+  seen: set[str] = set()
+  out: list[str] = []
+  for item in items:
+    cleaned = item.strip()
+    if cleaned and cleaned not in seen:
+      seen.add(cleaned)
+      out.append(cleaned)
+  return tuple(out)
+
+
+# Public Gemini, Imagen / Gemini Image & Veo Model Configuration Constants
+# Override any default via GEMINI_MODEL, IMAGEN_MODEL, VEO_MODEL, or UI pickers.
+DEFAULT_GEMINI_FLASH_MODEL = (
+    os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
+)
+DEFAULT_GEMINI_PRO_MODEL = (
+    os.environ.get("GEMINI_PRO_MODEL", "").strip() or "gemini-4-argon"
+)
+DEFAULT_IMAGEN_MODEL = (
+    os.environ.get("IMAGEN_MODEL", "").strip() or "gemini-3.1-flash-image"
+)
+DEFAULT_VEO_VIDEO_MODEL = (
+    os.environ.get("VEO_MODEL", "").strip() or "veo-3.1-fast-generate-001"
+)
+DEFAULT_ENABLE_LIVE_VEO = os.environ.get(
+    "ENABLE_LIVE_VEO", ""
+).strip().lower() in ("1", "true", "yes")
+
+GEMINI_MODEL_CASCADE: tuple[str, ...] = _ordered_unique((
     DEFAULT_GEMINI_FLASH_MODEL,
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
     DEFAULT_GEMINI_PRO_MODEL,
-)
-PUBLIC_IMAGE_MODELS: tuple[str, ...] = (
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-3.6-flash",
+    "gemini-3.1-pro-preview",
+    "gemini-2.5-flash",
+))
+PUBLIC_IMAGE_MODELS: tuple[str, ...] = _ordered_unique((
     DEFAULT_IMAGEN_MODEL,
+    "gemini-3.1-flash-image",
+    "gemini-3-pro-image",
+    "imagen-4.0-generate-001",
+    "imagen-4.0-fast-generate-001",
+    "imagen-4.0-ultra-generate-001",
+    "imagen-3.0-generate-002",
     "imagen-3.0-fast-generate-001",
-)
-PUBLIC_VIDEO_MODELS: tuple[str, ...] = (DEFAULT_VEO_VIDEO_MODEL,)
+))
+PUBLIC_VIDEO_MODELS: tuple[str, ...] = _ordered_unique((
+    DEFAULT_VEO_VIDEO_MODEL,
+    "veo-3.1-fast-generate-001",
+    "veo-3.1-generate-001",
+    "veo-3.1-lite-generate-001",
+    "veo-3.0-generate-001",
+    "veo-2.0-generate-001",
+))
+
+AVAILABLE_MODEL_CATALOG: dict[str, tuple[dict[str, str], ...]] = {
+    "gemini": (
+        {
+            "id": "gemini-3.8-flash",
+            "label": "Gemini 3.8 Flash (GA Default)",
+        },
+        {
+            "id": "gemini-4-hydrogen",
+            "label": "Gemini 4 Hydrogen (Fast Agentic)",
+        },
+        {
+            "id": "gemini-4-neon",
+            "label": "Gemini 4 Neon (High-Speed Frontier)",
+        },
+        {
+            "id": "gemini-4-argon",
+            "label": "Gemini 4 Argon (Efficient Reasoning)",
+        },
+        {
+            "id": "gemini-4-carbon",
+            "label": "Gemini 4 Carbon (Flagship Reasoning)",
+        },
+        {"id": "gemini-3.6-flash", "label": "Gemini 3.6 Flash"},
+        {
+            "id": "gemini-3.1-pro-preview",
+            "label": "Gemini 3.1 Pro (Preview)",
+        },
+        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash (Legacy)"},
+    ),
+    "image": (
+        {
+            "id": "gemini-3.1-flash-image",
+            "label": "Gemini 3.1 Flash Image (Latest Default)",
+        },
+        {
+            "id": "gemini-3-pro-image",
+            "label": "Gemini 3 Pro Image (Studio Fidelity)",
+        },
+        {
+            "id": "imagen-4.0-generate-001",
+            "label": "Imagen 4 Standard (Vertex AI)",
+        },
+        {
+            "id": "imagen-4.0-fast-generate-001",
+            "label": "Imagen 4 Fast (Vertex AI)",
+        },
+        {
+            "id": "imagen-4.0-ultra-generate-001",
+            "label": "Imagen 4 Ultra (Vertex AI)",
+        },
+        {
+            "id": "imagen-3.0-generate-002",
+            "label": "Imagen 3 (Legacy Fallback)",
+        },
+    ),
+    "veo": (
+        {
+            "id": "veo-3.1-fast-generate-001",
+            "label": "Veo 3.1 Fast (GA Default)",
+        },
+        {
+            "id": "veo-3.1-generate-001",
+            "label": "Veo 3.1 Standard (GA · Audio & 4K)",
+        },
+        {
+            "id": "veo-3.1-lite-generate-001",
+            "label": "Veo 3.1 Lite (GA)",
+        },
+        {"id": "veo-3.0-generate-001", "label": "Veo 3.0"},
+        {"id": "veo-2.0-generate-001", "label": "Veo 2.0 (Legacy Fallback)"},
+    ),
+}
+
+
+def resolve_model_cascade(
+    preferred_model: str | None,
+    env_var: str,
+    default_cascade: Sequence[str],
+) -> tuple[str, ...]:
+  """Builds a deduplicated model fallback cascade prioritizing user choice."""
+  candidates: list[str] = []
+  if preferred_model and preferred_model.strip():
+    candidates.append(preferred_model.strip())
+  env_val = os.environ.get(env_var, "").strip()
+  if env_val:
+    candidates.append(env_val)
+  candidates.extend(default_cascade)
+  return _ordered_unique(candidates)
+
+
+def get_available_model_catalog() -> dict[str, Any]:
+  """Returns selectable Gemini, Imagen/Gemini Image, and Veo model metadata."""
+  default_gemini = (
+      os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_FLASH_MODEL
+  )
+  default_image = (
+      os.environ.get("IMAGEN_MODEL", "").strip() or DEFAULT_IMAGEN_MODEL
+  )
+  default_veo = (
+      os.environ.get("VEO_MODEL", "").strip() or DEFAULT_VEO_VIDEO_MODEL
+  )
+  enable_live_veo = os.environ.get("ENABLE_LIVE_VEO", "").strip().lower() in (
+      "1",
+      "true",
+      "yes",
+  )
+
+  def _with_default(
+      entries: Sequence[Mapping[str, str]], default_id: str
+  ) -> list[dict[str, str]]:
+    items = [dict(e) for e in entries]
+    if default_id and not any(e["id"] == default_id for e in items):
+      items.insert(0, {"id": default_id, "label": f"{default_id} (Env)"})
+    return items
+
+  return {
+      "gemini": _with_default(
+          AVAILABLE_MODEL_CATALOG["gemini"], default_gemini
+      ),
+      "image": _with_default(AVAILABLE_MODEL_CATALOG["image"], default_image),
+      "veo": _with_default(AVAILABLE_MODEL_CATALOG["veo"], default_veo),
+      "defaults": {
+          "gemini": default_gemini,
+          "image": default_image,
+          "veo": default_veo,
+          "enable_live_veo": enable_live_veo,
+      },
+  }
+
 
 A2UI_STREAM_MIME_TYPE = "application/a2ui+json"
 ADK_A2UI_MIME_TYPE = "application/json+a2ui"
@@ -1211,8 +1388,8 @@ def get_genai_backend_status() -> dict[str, Any]:
         "mode": "gemini_api_key",
         "label": "Live Gemini API (GEMINI_API_KEY)",
         "detail": (
-            "Calling live Gemini / Imagen models via google-genai SDK using"
-            " GEMINI_API_KEY."
+            "Calling live Gemini, Imagen / Gemini Image, and Veo models via"
+            " google-genai SDK using GEMINI_API_KEY."
         ),
     }
   if project_id:
@@ -1221,8 +1398,8 @@ def get_genai_backend_status() -> dict[str, Any]:
         "mode": "vertex_ai",
         "label": f"Live Vertex AI ({project_id} · {location})",
         "detail": (
-            "Calling live Gemini / Imagen models via Vertex AI project"
-            f" '{project_id}' ({location})."
+            "Calling live Gemini, Imagen / Gemini Image, and Veo models via"
+            f" Vertex AI project '{project_id}' ({location})."
         ),
     }
   return {
@@ -1232,7 +1409,8 @@ def get_genai_backend_status() -> dict[str, Any]:
       "detail": (
           "Running with deterministic local demo fallback because neither"
           " GEMINI_API_KEY nor GOOGLE_CLOUD_PROJECT is exported. Export"
-          " GEMINI_API_KEY to enable live Gemini 2.5 & Imagen 3."
+          " GEMINI_API_KEY (or GOOGLE_CLOUD_PROJECT) to enable live Gemini,"
+          " Imagen, and Veo models."
       ),
   }
 
@@ -1850,7 +2028,7 @@ def apply_grounded_resources_to_profile(
   return profile
 
 
-_CREATIVE_GENERATION_SYSTEM_PROMPT = """You are the Marketing Campaign Studio & Trends Agent Lead Orchestrator powered by Gemini (`gemini-2.5-flash`).
+_CREATIVE_GENERATION_SYSTEM_PROMPT = """You are the Marketing Campaign Studio & Trends Agent Lead Orchestrator powered by Gemini.
 You power BOTH:
 1. The Trends Agent (`TrendExplanationCanvas` A2UI Macro: `About` tab with 2 top YouTube videos, 4 intelligence sections, Timeline, and 6 grounded publisher sources; `Engagement` tab with 30-day `Volume`/`Processing` trajectory and ranked YouTube Shorts & TikTok social posts with comment sentiment analysis).
 2. The 6-Module Campaign Studio (`CampaignStudioShell` A2UI Macro: Overview, Explore Trends, Chat with Personas, Generate Master Brief, Asset Compliance Approvals, and MMM Optimization).
@@ -1958,6 +2136,7 @@ async def generate_creative_with_gemini(
     subagent_route: str = "MarketingOrchestrator",
     active_macro: str = "TrendExplanationCanvas",
     timeout_sec: float = 25.0,
+    gemini_model: str | None = None,
 ) -> dict[str, Any] | None:
   """Generates fresh Trend & Campaign Studio intelligence via `google-genai`.
 
@@ -1967,6 +2146,7 @@ async def generate_creative_with_gemini(
     subagent_route: Routed ADK sub-agent label.
     active_macro: Target A2UI v0.9 macro name.
     timeout_sec: Per-model timeout in seconds.
+    gemini_model: Optional user-selected Gemini model ID tried first.
 
   Returns:
     Dictionary with `profile`, `model_used`, `thought_summary`, and `reply` on
@@ -2011,8 +2191,11 @@ async def generate_creative_with_gemini(
       " Studio JSON object tailored specifically to the User Request."
   )
 
+  candidate_models = resolve_model_cascade(
+      gemini_model, "GEMINI_MODEL", GEMINI_MODEL_CASCADE
+  )
   last_error = "No candidate Gemini model returned a valid JSON payload."
-  for candidate_model in GEMINI_MODEL_CASCADE:
+  for candidate_model in candidate_models:
     configs_to_try = [
         types.GenerateContentConfig(
             system_instruction=_CREATIVE_GENERATION_SYSTEM_PROMPT,
@@ -2576,10 +2759,11 @@ def _resolve_grounded_visual_reference(
 async def generate_live_image_with_imagen(
     prompt: str,
     brand_guideline: str = "Ads",
-    timeout_sec: float = 18.0,
+    timeout_sec: float = 20.0,
     grounded_resources: Mapping[str, Any] | None = None,
+    image_model: str | None = None,
 ) -> tuple[str | None, str | None]:
-  """Calls public Imagen 3 (`imagen-3.0-generate-002`) via `google-genai` when configured."""
+  """Calls Imagen 4/3 or Gemini native image generation via `google-genai`."""
   bg_info = GROUNDED_BRAND_GUIDELINES.get(
       brand_guideline, GROUNDED_BRAND_GUIDELINES["Ads"]
   )
@@ -2594,31 +2778,57 @@ async def generate_live_image_with_imagen(
         f"Follow {brand_guideline} Brand Guidelines ({bg_info['rules']})."
         f" Color palette: {bg_info['palette']}."
     )
-    for model_name in PUBLIC_IMAGE_MODELS:
+    candidate_models = resolve_model_cascade(
+        image_model, "IMAGEN_MODEL", PUBLIC_IMAGE_MODELS
+    )
+    for model_name in candidate_models:
       try:
-        resp = await asyncio.wait_for(
-            client.aio.models.generate_images(
-                model=model_name,
-                prompt=img_prompt,
-                config=types.GenerateImagesConfig(
-                    number_of_images=1,
-                    output_mime_type="image/jpeg",
-                    aspect_ratio="16:9",
-                ),
-            ),
-            timeout=timeout_sec,
-        )
-        gen_imgs = getattr(resp, "generated_images", None) or []
-        if gen_imgs and getattr(gen_imgs[0], "image", None):
-          raw_bytes = getattr(gen_imgs[0].image, "image_bytes", None)
-          if raw_bytes:
-            b64_str = base64.b64encode(bytes(raw_bytes)).decode("ascii")
-            return (
-                f"data:image/jpeg;base64,{b64_str}",
-                f"{model_name} (google-genai SDK · Live)",
-            )
+        if model_name.lower().startswith("gemini-"):
+          resp = await asyncio.wait_for(
+              client.aio.models.generate_content(
+                  model=model_name,
+                  contents=img_prompt,
+                  config=types.GenerateContentConfig(
+                      response_modalities=["IMAGE", "TEXT"],
+                  ),
+              ),
+              timeout=timeout_sec,
+          )
+          if resp.candidates and resp.candidates[0].content:
+            for part in resp.candidates[0].content.parts or []:
+              inline = getattr(part, "inline_data", None)
+              mime = str(getattr(inline, "mime_type", "") or "")
+              raw_bytes = getattr(inline, "data", None)
+              if raw_bytes and mime.startswith("image/"):
+                b64_str = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+                return (
+                    f"data:{mime};base64,{b64_str}",
+                    f"{model_name} (google-genai SDK · Live)",
+                )
+        else:
+          resp = await asyncio.wait_for(
+              client.aio.models.generate_images(
+                  model=model_name,
+                  prompt=img_prompt,
+                  config=types.GenerateImagesConfig(
+                      number_of_images=1,
+                      output_mime_type="image/jpeg",
+                      aspect_ratio="16:9",
+                  ),
+              ),
+              timeout=timeout_sec,
+          )
+          gen_imgs = getattr(resp, "generated_images", None) or []
+          if gen_imgs and getattr(gen_imgs[0], "image", None):
+            raw_bytes = getattr(gen_imgs[0].image, "image_bytes", None)
+            if raw_bytes:
+              b64_str = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+              return (
+                  f"data:image/jpeg;base64,{b64_str}",
+                  f"{model_name} (google-genai SDK · Live)",
+              )
       except Exception as err:  # pylint: disable=broad-exception-caught
-        logger.warning("Imagen %s notice: %s", model_name, err)
+        logger.warning("Image model %s notice: %s", model_name, err)
         continue
 
   return (
@@ -2634,8 +2844,12 @@ async def generate_live_video_with_veo(
     grounded_resources: Mapping[str, Any] | None = None,
     hero_image_url: str | None = None,
     use_live_gemini: bool = True,
+    gemini_model: str | None = None,
+    veo_model: str | None = None,
+    enable_live_veo: bool = False,
+    veo_timeout_sec: float = 90.0,
 ) -> dict[str, Any]:
-  """Synthesizes a 3-scene motion ad stream conditioned on grounded product frames."""
+  """Generates a live Veo MP4 (when enabled) or 3-scene motion storyboard."""
   bg_info = GROUNDED_BRAND_GUIDELINES.get(
       brand_guideline, GROUNDED_BRAND_GUIDELINES["Ads"]
   )
@@ -2643,6 +2857,14 @@ async def generate_live_video_with_veo(
   frame_1 = hero_image_url or g_ref["primary_data_url"]
   frame_2 = g_ref["secondary_data_url"] or frame_1
   nonce = uuid.uuid4().hex[:6]
+
+  video_cascade = resolve_model_cascade(
+      veo_model, "VEO_MODEL", PUBLIC_VIDEO_MODELS
+  )
+  gemini_cascade = resolve_model_cascade(
+      gemini_model, "GEMINI_MODEL", GEMINI_MODEL_CASCADE
+  )
+  primary_veo = video_cascade[0]
 
   scene_1_caption = f"Scene 1: {prompt[:44]} — Studio Plinth Reveal"
   scene_2_caption = (
@@ -2652,53 +2874,127 @@ async def generate_live_video_with_veo(
       f"Scene 3: Discover {prompt[:32]} on Google {brand_guideline}"
   )
 
+  generated_mp4_url: str | None = None
+  live_veo_model_used: str | None = None
+  veo_notice = ""
   live_captions_used = False
   client = get_genai_client() if use_live_gemini else None
-  if client is not None:
-    try:
-      dir_sys = (
-          f"You are a {DEFAULT_VEO_VIDEO_MODEL} Video Storyboard Director."
-          " Given a prompt and brand guideline, return ONLY a JSON object with"
-          ' 3 short lower-third captions (each under 48 chars): {"scene_1":'
-          ' "...", "scene_2": "...", "scene_3": "..."}.'
-      )
-      resp = await asyncio.wait_for(
-          client.aio.models.generate_content(
-              model=DEFAULT_GEMINI_FLASH_MODEL,
-              contents=(
-                  f"Prompt: {prompt} (Seed: {nonce})\nBrand:"
-                  f" {brand_guideline} ({bg_info['palette']})"
-              ),
-              config=types.GenerateContentConfig(
-                  system_instruction=dir_sys,
-                  temperature=0.8,
-                  response_mime_type="application/json",
-              ),
-          ),
-          timeout=timeout_sec,
-      )
-      raw_j = (resp.text or "").strip()
-      if raw_j:
-        cleaned = (
-            re.sub(r"^```(?:json)?\s*", "", raw_j)
-            .strip()
-            .removesuffix("```")
-            .strip()
+
+  if client is not None and enable_live_veo:
+    veo_prompt = (
+        f"Cinematic 16:9 studio product commercial for {prompt}. "
+        f"{g_ref['visual_spec']} Brand palette: {bg_info['palette']}. "
+        "Smooth camera orbit, studio lighting, crisp product focus."
+    )
+    for candidate_veo in video_cascade:
+      try:
+        veo_cfg = types.GenerateVideosConfig(
+            aspect_ratio="16:9",
+            number_of_videos=1,
         )
-        parsed_dir = json.loads(cleaned)
-        if isinstance(parsed_dir, dict):
-          scene_1_caption = str(parsed_dir.get("scene_1") or scene_1_caption)[
-              :54
-          ]
-          scene_2_caption = str(parsed_dir.get("scene_2") or scene_2_caption)[
-              :54
-          ]
-          scene_3_caption = str(parsed_dir.get("scene_3") or scene_3_caption)[
-              :54
-          ]
-          live_captions_used = True
-    except Exception as err:  # pylint: disable=broad-exception-caught
-      logger.warning("Veo storyboard caption notice: %s", err)
+        if hasattr(types, "GenerateVideosSource"):
+          operation = await asyncio.wait_for(
+              client.aio.models.generate_videos(
+                  model=candidate_veo,
+                  source=types.GenerateVideosSource(prompt=veo_prompt),
+                  config=veo_cfg,
+              ),
+              timeout=25.0,
+          )
+        else:
+          operation = await asyncio.wait_for(
+              client.aio.models.generate_videos(
+                  model=candidate_veo,
+                  prompt=veo_prompt,
+                  config=veo_cfg,
+              ),
+              timeout=25.0,
+          )
+        poll_deadline = asyncio.get_running_loop().time() + veo_timeout_sec
+        while not getattr(operation, "done", False):
+          if asyncio.get_running_loop().time() >= poll_deadline:
+            raise TimeoutError(
+                f"Veo operation exceeded {int(veo_timeout_sec)}s"
+            )
+          await asyncio.sleep(5.0)
+          operation = await client.aio.operations.get(operation)
+
+        op_resp = getattr(operation, "response", None) or getattr(
+            operation, "result", None
+        )
+        gen_vids = getattr(op_resp, "generated_videos", None) or []
+        if gen_vids and getattr(gen_vids[0], "video", None):
+          vid_obj = gen_vids[0].video
+          raw_mp4 = getattr(vid_obj, "video_bytes", None)
+          if not raw_mp4 and hasattr(client.aio, "files"):
+            downloaded = await client.aio.files.download(file=vid_obj)
+            if isinstance(downloaded, (bytes, bytearray)):
+              raw_mp4 = bytes(downloaded)
+            else:
+              raw_mp4 = getattr(vid_obj, "video_bytes", None)
+          if raw_mp4:
+            mp4_b64 = base64.b64encode(bytes(raw_mp4)).decode("ascii")
+            generated_mp4_url = f"data:video/mp4;base64,{mp4_b64}"
+            live_veo_model_used = (
+                f"{candidate_veo} (google-genai SDK · Live MP4)"
+            )
+            break
+        veo_notice = f"{candidate_veo} completed without downloadable MP4."
+      except Exception as err:  # pylint: disable=broad-exception-caught
+        veo_notice = f"{candidate_veo}: {type(err).__name__}: {str(err)[:160]}"
+        logger.warning("Veo model %s notice: %s", candidate_veo, err)
+        continue
+
+  if client is not None and not generated_mp4_url:
+    dir_sys = (
+        f"You are a {primary_veo} Video Storyboard Director."
+        " Given a prompt and brand guideline, return ONLY a JSON object with"
+        ' 3 short lower-third captions (each under 48 chars): {"scene_1":'
+        ' "...", "scene_2": "...", "scene_3": "..."}.'
+    )
+    for candidate_gemini in gemini_cascade:
+      try:
+        resp = await asyncio.wait_for(
+            client.aio.models.generate_content(
+                model=candidate_gemini,
+                contents=(
+                    f"Prompt: {prompt} (Seed: {nonce})\nBrand:"
+                    f" {brand_guideline} ({bg_info['palette']})"
+                ),
+                config=types.GenerateContentConfig(
+                    system_instruction=dir_sys,
+                    temperature=0.8,
+                    response_mime_type="application/json",
+                ),
+            ),
+            timeout=timeout_sec,
+        )
+        raw_j = (resp.text or "").strip()
+        if raw_j:
+          cleaned = (
+              re.sub(r"^```(?:json)?\s*", "", raw_j)
+              .strip()
+              .removesuffix("```")
+              .strip()
+          )
+          parsed_dir = json.loads(cleaned)
+          if isinstance(parsed_dir, dict):
+            scene_1_caption = str(parsed_dir.get("scene_1") or scene_1_caption)[
+                :54
+            ]
+            scene_2_caption = str(parsed_dir.get("scene_2") or scene_2_caption)[
+                :54
+            ]
+            scene_3_caption = str(parsed_dir.get("scene_3") or scene_3_caption)[
+                :54
+            ]
+            live_captions_used = True
+            break
+      except Exception as err:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            "Veo storyboard caption (%s) notice: %s", candidate_gemini, err
+        )
+        continue
 
   def _esc(s: str) -> str:
     return (
@@ -2757,15 +3053,19 @@ async def generate_live_video_with_veo(
   </g>
 </svg>"""
   b64_str = base64.b64encode(animated_svg.encode("utf-8")).decode("ascii")
-  if live_captions_used:
+  if live_veo_model_used:
+    video_model_used = live_veo_model_used
+  elif live_captions_used:
     video_model_used = (
-        f"{DEFAULT_VEO_VIDEO_MODEL} (Live Gemini Storyboard + Keyframe Motion)"
+        f"{primary_veo} (Live Gemini Storyboard + Keyframe Motion)"
     )
   else:
     video_model_used = "Local Keyframe Motion Storyboard (Demo Fallback)"
   return {
       "animated_svg_url": f"data:image/svg+xml;base64,{b64_str}",
+      "generated_video_mp4_url": generated_mp4_url,
       "video_model_used": video_model_used,
+      "veo_notice": veo_notice,
   }
 
 
@@ -2774,8 +3074,9 @@ async def generate_compliance_checks_with_gemini(
     ad_format: str = "Demand Gen (single image)",
     brand_guideline: str = "Ads",
     language: str = "English (US)",
-    timeout_sec: float = 9.0,
+    timeout_sec: float = 15.0,
     grounded_resources: Mapping[str, Any] | None = None,
+    gemini_model: str | None = None,
 ) -> list[dict[str, str]] | None:
   """Audits all 12 Brand & Legal compliance checks via `google-genai`."""
   client = get_genai_client()
@@ -2809,58 +3110,68 @@ async def generate_compliance_checks_with_gemini(
       f"Third-Party IP Detected: {g_ref['is_third_party_ip']} (Owner:"
       f" {g_ref['ip_owner']})"
   )
-  try:
-    resp = await asyncio.wait_for(
-        client.aio.models.generate_content(
-            model=DEFAULT_GEMINI_FLASH_MODEL,
-            contents=audit_msg,
-            config=types.GenerateContentConfig(
-                system_instruction=_COMPLIANCE_CHECK_SYSTEM_PROMPT,
-                temperature=0.3,
-                response_mime_type="application/json",
-            ),
-        ),
-        timeout=timeout_sec,
-    )
-    raw = (resp.text or "").strip()
-    if not raw:
-      return None
-    cleaned = (
-        re.sub(r"^```(?:json)?\s*", "", raw).strip().removesuffix("```").strip()
-    )
-    parsed = json.loads(cleaned)
-    checks = parsed.get("checks") if isinstance(parsed, dict) else parsed
-    if isinstance(checks, list) and len(checks) >= 12:
-      out: list[dict[str, str]] = []
-      for c in checks[:12]:
-        if isinstance(c, dict):
-          dim = str(c.get("dimension") or "Brand Check")
-          cat = str(c.get("category") or "Brand")
-          st = str(c.get("status") or "Aligned")
-          if st not in ("Critical", "Suggestion", "Aligned"):
-            st = "Aligned"
-          if not is_remediated:
-            if dim in ("Claims Check", "Ads Claims"):
-              st = "Critical"
-              cat = "Legal"
-            elif (
-                dim == "IP, Likeness, & Third-Party Allusions"
-                and g_ref["is_third_party_ip"]
-            ):
-              st = "Critical"
-              cat = "Legal"
-            elif dim in ("Imagery", "Product Fidelity") and st == "Aligned":
-              st = "Suggestion"
-              cat = "Brand"
-          out.append({
-              "dimension": dim,
-              "category": cat,
-              "status": st,
-              "finding": str(c.get("finding") or ""),
-          })
-      return out
-  except Exception as err:  # pylint: disable=broad-exception-caught
-    logger.warning("Compliance check model notice: %s", err)
+  candidate_models = resolve_model_cascade(
+      gemini_model, "GEMINI_MODEL", GEMINI_MODEL_CASCADE
+  )
+  for candidate_model in candidate_models:
+    try:
+      resp = await asyncio.wait_for(
+          client.aio.models.generate_content(
+              model=candidate_model,
+              contents=audit_msg,
+              config=types.GenerateContentConfig(
+                  system_instruction=_COMPLIANCE_CHECK_SYSTEM_PROMPT,
+                  temperature=0.3,
+                  response_mime_type="application/json",
+              ),
+          ),
+          timeout=timeout_sec,
+      )
+      raw = (resp.text or "").strip()
+      if not raw:
+        continue
+      cleaned = (
+          re.sub(r"^```(?:json)?\s*", "", raw)
+          .strip()
+          .removesuffix("```")
+          .strip()
+      )
+      parsed = json.loads(cleaned)
+      checks = parsed.get("checks") if isinstance(parsed, dict) else parsed
+      if isinstance(checks, list) and len(checks) >= 12:
+        out: list[dict[str, str]] = []
+        for c in checks[:12]:
+          if isinstance(c, dict):
+            dim = str(c.get("dimension") or "Brand Check")
+            cat = str(c.get("category") or "Brand")
+            st = str(c.get("status") or "Aligned")
+            if st not in ("Critical", "Suggestion", "Aligned"):
+              st = "Aligned"
+            if not is_remediated:
+              if dim in ("Claims Check", "Ads Claims"):
+                st = "Critical"
+                cat = "Legal"
+              elif (
+                  dim == "IP, Likeness, & Third-Party Allusions"
+                  and g_ref["is_third_party_ip"]
+              ):
+                st = "Critical"
+                cat = "Legal"
+              elif dim in ("Imagery", "Product Fidelity") and st == "Aligned":
+                st = "Suggestion"
+                cat = "Brand"
+            out.append({
+                "dimension": dim,
+                "category": cat,
+                "status": st,
+                "finding": str(c.get("finding") or ""),
+            })
+        return out
+    except Exception as err:  # pylint: disable=broad-exception-caught
+      logger.warning(
+          "Compliance check model %s notice: %s", candidate_model, err
+      )
+      continue
   return None
 
 
@@ -2870,8 +3181,12 @@ async def generate_asset_studio_with_gemini(
     brand_guideline: str = "Ads",
     language: str = "English (US)",
     timeout_sec: float = 25.0,
+    gemini_model: str | None = None,
+    image_model: str | None = None,
+    veo_model: str | None = None,
+    enable_live_veo: bool = False,
 ) -> dict[str, Any] | None:
-  """Orchestrates Imagen 3, Veo 2, Gemini text copy, and 12 compliance checks."""
+  """Orchestrates Gemini, Imagen/Gemini Image, Veo, and 12 compliance checks."""
   client = get_genai_client()
   if client is None:
     return None
@@ -2885,8 +3200,9 @@ async def generate_asset_studio_with_gemini(
       generate_live_image_with_imagen(
           prompt=prompt,
           brand_guideline=brand_guideline,
-          timeout_sec=min(timeout_sec, 18.0),
+          timeout_sec=min(timeout_sec, 20.0),
           grounded_resources=grounded_resources,
+          image_model=image_model,
       )
   )
   compliance_task = asyncio.create_task(
@@ -2897,6 +3213,7 @@ async def generate_asset_studio_with_gemini(
           language=language,
           timeout_sec=min(timeout_sec, 18.0),
           grounded_resources=grounded_resources,
+          gemini_model=gemini_model,
       )
   )
 
@@ -2915,8 +3232,11 @@ async def generate_asset_studio_with_gemini(
       " and visual reasoning."
   )
 
+  candidate_models = resolve_model_cascade(
+      gemini_model, "GEMINI_MODEL", GEMINI_MODEL_CASCADE
+  )
   last_error = "No candidate Gemini model returned valid Asset Studio JSON."
-  for candidate_model in GEMINI_MODEL_CASCADE:
+  for candidate_model in candidate_models:
     try:
       resp = await asyncio.wait_for(
           client.aio.models.generate_content(
@@ -2955,6 +3275,9 @@ async def generate_asset_studio_with_gemini(
           grounded_resources=grounded_resources,
           hero_image_url=gen_img_url,
           use_live_gemini=True,
+          gemini_model=candidate_model,
+          veo_model=veo_model,
+          enable_live_veo=enable_live_veo,
       )
       vid_model = (video_res or {}).get(
           "video_model_used"
@@ -2970,7 +3293,11 @@ async def generate_asset_studio_with_gemini(
           "secondary_image_url": g_ref["secondary_data_url"],
           "image_model_used": gen_img_model or DEFAULT_IMAGEN_MODEL,
           "generated_video_svg_url": (video_res or {}).get("animated_svg_url"),
+          "generated_video_mp4_url": (
+              (video_res or {}).get("generated_video_mp4_url")
+          ),
           "video_model_used": vid_model,
+          "veo_notice": (video_res or {}).get("veo_notice", ""),
           "live_compliance_checks": live_compliance_checks,
           "brand_guideline_info": bg_info,
           "model_used": model_label,
@@ -3053,11 +3380,22 @@ async def separate_a2ui_data_from_text(
 # ---------------------------------------------------------------------------
 # Campaign Studio ADK Subagent Definitions
 # ---------------------------------------------------------------------------
-def create_trend_explorer_agent() -> llm_agent.LlmAgent:
+def _active_agent_model(model: str | None = None) -> str:
+  """Resolves the active Gemini model for ADK sub-agents and orchestrator."""
+  return (
+      (model or "").strip()
+      or os.environ.get("GEMINI_MODEL", "").strip()
+      or DEFAULT_GEMINI_FLASH_MODEL
+  )
+
+
+def create_trend_explorer_agent(
+    model: str | None = None,
+) -> llm_agent.LlmAgent:
   """Subagent specializing in Campaign Studio 'Explore Trends' & Scenario 1."""
   return llm_agent.LlmAgent(
       name="TrendExplorer",
-      model=DEFAULT_GEMINI_FLASH_MODEL,
+      model=_active_agent_model(model),
       instruction=(
           "You are the TrendExplorer sub-agent for Campaign Studio"
           " (`skills/campaign-studio-a2ui/SKILL.md`). Your goal is to analyze"
@@ -3074,11 +3412,13 @@ def create_trend_explorer_agent() -> llm_agent.LlmAgent:
   )
 
 
-def create_persona_researcher_agent() -> llm_agent.LlmAgent:
+def create_persona_researcher_agent(
+    model: str | None = None,
+) -> llm_agent.LlmAgent:
   """Subagent specializing in Campaign Studio 'Chat with Personas' insights."""
   return llm_agent.LlmAgent(
       name="PersonaResearcher",
-      model=DEFAULT_GEMINI_FLASH_MODEL,
+      model=_active_agent_model(model),
       instruction=(
           "You are the PersonaResearcher sub-agent for Campaign Studio."
           " You synthesize consumer psychology, audience segments, motivations,"
@@ -3089,11 +3429,13 @@ def create_persona_researcher_agent() -> llm_agent.LlmAgent:
   )
 
 
-def create_asset_generator_agent() -> llm_agent.LlmAgent:
+def create_asset_generator_agent(
+    model: str | None = None,
+) -> llm_agent.LlmAgent:
   """Subagent specializing in Creative Asset Studio & Master Briefs."""
   return llm_agent.LlmAgent(
       name="AssetGenerator",
-      model=DEFAULT_GEMINI_FLASH_MODEL,
+      model=_active_agent_model(model),
       instruction=(
           "You are the AssetGenerator sub-agent for Campaign Studio. You"
           " author Master Campaign Briefs (`CreativeBriefCard` macro) and"
@@ -3104,11 +3446,13 @@ def create_asset_generator_agent() -> llm_agent.LlmAgent:
   )
 
 
-def create_asset_reviewer_agent() -> llm_agent.LlmAgent:
+def create_asset_reviewer_agent(
+    model: str | None = None,
+) -> llm_agent.LlmAgent:
   """Subagent specializing in 12-point Brand & Legal compliance review."""
   return llm_agent.LlmAgent(
       name="AssetReviewer",
-      model=DEFAULT_GEMINI_FLASH_MODEL,
+      model=_active_agent_model(model),
       instruction=(
           "You are the AssetReviewer sub-agent for Campaign Studio. You"
           " audit creative assets against 12 Brand & Legal compliance"
@@ -3119,11 +3463,13 @@ def create_asset_reviewer_agent() -> llm_agent.LlmAgent:
   )
 
 
-def create_campaign_optimizer_agent() -> llm_agent.LlmAgent:
+def create_campaign_optimizer_agent(
+    model: str | None = None,
+) -> llm_agent.LlmAgent:
   """Subagent specializing in Campaign Studio 'Optimize Assets & Run MMM'."""
   return llm_agent.LlmAgent(
       name="CampaignOptimizer",
-      model=DEFAULT_GEMINI_FLASH_MODEL,
+      model=_active_agent_model(model),
       instruction=(
           "You are the CampaignOptimizer sub-agent for Campaign Studio."
           " You evaluate Marketing Mix Modeling (MMM) experiments, ROAS/CTR"
@@ -3134,11 +3480,13 @@ def create_campaign_optimizer_agent() -> llm_agent.LlmAgent:
   )
 
 
-def create_asset_uploader_agent() -> llm_agent.LlmAgent:
+def create_asset_uploader_agent(
+    model: str | None = None,
+) -> llm_agent.LlmAgent:
   """Subagent specializing in Campaign Studio activations and publishing."""
   return llm_agent.LlmAgent(
       name="AssetUploader",
-      model=DEFAULT_GEMINI_FLASH_MODEL,
+      model=_active_agent_model(model),
       instruction=(
           "You are the AssetUploader sub-agent for Campaign Studio. You"
           " manage campaign activations, localization handoffs, and scheduling"
@@ -3151,14 +3499,17 @@ def create_asset_uploader_agent() -> llm_agent.LlmAgent:
 # ---------------------------------------------------------------------------
 # Lead Marketing Campaign Studio Orchestrator Agent
 # ---------------------------------------------------------------------------
-def create_marketing_orchestrator() -> llm_agent.LlmAgent:
+def create_marketing_orchestrator(
+    model: str | None = None,
+) -> llm_agent.LlmAgent:
   """Hierarchical Marketing Orchestrator integrating A2UI v0.9 Macros."""
-  trend_explorer = create_trend_explorer_agent()
-  persona_researcher = create_persona_researcher_agent()
-  asset_generator = create_asset_generator_agent()
-  asset_reviewer = create_asset_reviewer_agent()
-  campaign_optimizer = create_campaign_optimizer_agent()
-  asset_uploader = create_asset_uploader_agent()
+  resolved_model = _active_agent_model(model)
+  trend_explorer = create_trend_explorer_agent(resolved_model)
+  persona_researcher = create_persona_researcher_agent(resolved_model)
+  asset_generator = create_asset_generator_agent(resolved_model)
+  asset_reviewer = create_asset_reviewer_agent(resolved_model)
+  campaign_optimizer = create_campaign_optimizer_agent(resolved_model)
+  asset_uploader = create_asset_uploader_agent(resolved_model)
 
   tools = [
       agent_tool.AgentTool(agent=trend_explorer),
@@ -3171,7 +3522,7 @@ def create_marketing_orchestrator() -> llm_agent.LlmAgent:
 
   return llm_agent.LlmAgent(
       name="MarketingOrchestrator",
-      model=DEFAULT_GEMINI_FLASH_MODEL,
+      model=resolved_model,
       instruction=(
           "You are the Marketing Campaign Studio Lead Orchestrator"
           " (`skills/campaign-studio-a2ui/SKILL.md`). You coordinate"
@@ -3308,9 +3659,10 @@ def build_deployment_spec(
     project: str = "example-project",
     location: str = "us-central1",
     staging_bucket: str = "",
+    model: str | None = None,
 ) -> dict[str, Any]:
   """Builds and validates the deployment manifest (used by `--dry_run`)."""
-  orchestrator = create_marketing_orchestrator()
+  orchestrator = create_marketing_orchestrator(model=model)
   expander = get_campaign_studio_expander()
   subagent_names = [
       getattr(getattr(tool, "agent", None), "name", str(tool))
@@ -3329,11 +3681,14 @@ def build_deployment_spec(
         for skill in getattr(agent_card, "skills", None) or []
     ]
 
+  model_catalog = get_available_model_catalog()
   return {
       "project": project,
       "location": location,
       "staging_bucket": staging_bucket or f"gs://{project}-agent-staging",
       "orchestrator_name": orchestrator.name,
+      "orchestrator_model": orchestrator.model,
+      "default_models": model_catalog["defaults"],
       "subagents": subagent_names,
       "registered_macros": sorted(expander.macro_names),
       "catalog_url": COMPOSITE_CATALOG_URL,
@@ -3401,6 +3756,14 @@ def main() -> None:
       help="GCS staging bucket (e.g. gs://your-bucket-staging)",
   )
   parser.add_argument(
+      "--model",
+      default=os.environ.get("GEMINI_MODEL", ""),
+      help=(
+          "Gemini model ID for the ADK orchestrator and sub-agents"
+          f" (default: {DEFAULT_GEMINI_FLASH_MODEL})."
+      ),
+  )
+  parser.add_argument(
       "--dry_run",
       action="store_true",
       help=(
@@ -3409,11 +3772,14 @@ def main() -> None:
       ),
   )
   args = parser.parse_args()
+  if args.model:
+    os.environ["GEMINI_MODEL"] = args.model
   if args.dry_run:
     spec = build_deployment_spec(
         project=args.project or "example-project",
         location=args.location,
         staging_bucket=args.staging_bucket,
+        model=args.model or None,
     )
     print(json.dumps(spec, indent=2))
     return

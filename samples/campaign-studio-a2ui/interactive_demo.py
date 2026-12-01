@@ -42,6 +42,7 @@ A2UI_METADATA_PATH = deploy_agent.A2UI_METADATA_PATH
 A2UI_STREAM_MIME_TYPE = deploy_agent.A2UI_STREAM_MIME_TYPE
 A2aTaskBridge = deploy_agent.A2aTaskBridge
 AD_FORMAT_SCHEMAS = deploy_agent.AD_FORMAT_SCHEMAS
+AVAILABLE_MODEL_CATALOG = deploy_agent.AVAILABLE_MODEL_CATALOG
 CAMPAIGN_STUDIO_MACROS = a2ui_macros.CAMPAIGN_STUDIO_MACROS
 COMPOSITE_CATALOG_URL = a2ui_macros.COMPOSITE_CATALOG_URL
 DEFAULT_GEMINI_FLASH_MODEL = deploy_agent.DEFAULT_GEMINI_FLASH_MODEL
@@ -50,6 +51,8 @@ DEFAULT_VEO_VIDEO_MODEL = deploy_agent.DEFAULT_VEO_VIDEO_MODEL
 EMIT_A2UI_SUCCESS = deploy_agent.EMIT_A2UI_SUCCESS
 GEMINI_MODEL_CASCADE = deploy_agent.GEMINI_MODEL_CASCADE
 GROUNDED_BRAND_GUIDELINES = deploy_agent.GROUNDED_BRAND_GUIDELINES
+PUBLIC_IMAGE_MODELS = deploy_agent.PUBLIC_IMAGE_MODELS
+PUBLIC_VIDEO_MODELS = deploy_agent.PUBLIC_VIDEO_MODELS
 REFERENCE_DEPLOYMENTS = deploy_agent.REFERENCE_DEPLOYMENTS
 SUPPORTED_82_LANGUAGES = deploy_agent.SUPPORTED_82_LANGUAGES
 apply_grounded_resources_to_profile = (
@@ -67,6 +70,7 @@ generate_asset_studio_with_gemini = (
 )
 generate_creative_with_gemini = deploy_agent.generate_creative_with_gemini
 generate_live_video_with_veo = deploy_agent.generate_live_video_with_veo
+get_available_model_catalog = deploy_agent.get_available_model_catalog
 get_genai_backend_status = deploy_agent.get_genai_backend_status
 is_exact_video_url = deploy_agent.is_exact_video_url
 is_grounded_deep_url = deploy_agent.is_grounded_deep_url
@@ -2246,6 +2250,7 @@ async def process_campaign_prompt(
     a2ui_action: Mapping[str, Any] | None = None,
     deployment_key: str = "default",
     ground_resources: bool = False,
+    gemini_model: str | None = None,
 ) -> dict[str, Any]:
   """Runs a prompt through the Marketing Multi-Agent & A2UI Macro pipeline.
 
@@ -2259,6 +2264,7 @@ async def process_campaign_prompt(
     deployment_key: Reference deployment profile key.
     ground_resources: If True, grounds YouTube videos and web articles even when
       `use_live_gemini` is False.
+    gemini_model: Optional user-selected Gemini model ID tried first.
 
   Returns:
     Dictionary containing the routed sub-agent, active tab index, updated
@@ -2336,12 +2342,17 @@ async def process_campaign_prompt(
   )
   live_gemini_reply = ""
 
+  model_catalog = get_available_model_catalog()
+  selected_gemini_model = (gemini_model or "").strip() or model_catalog[
+      "defaults"
+  ]["gemini"]
   if use_live_gemini:
     live_res = await generate_creative_with_gemini(
         prompt=effective_prompt,
         current_profile=updated_profile,
         subagent_route=subagent_route,
         active_macro=active_macro,
+        gemini_model=selected_gemini_model,
     )
     if live_res and isinstance(live_res.get("profile"), dict):
       fallback_for_norm = copy.deepcopy(updated_profile)
@@ -2477,6 +2488,13 @@ async def process_campaign_prompt(
       "backend_notice": backend_notice,
       "live_gemini_configured": bool(backend_status["configured"]),
       "live_gemini_used": live_used,
+      "model_catalog": model_catalog,
+      "selected_models": {
+          "gemini": selected_gemini_model,
+          "image": model_catalog["defaults"]["image"],
+          "veo": model_catalog["defaults"]["veo"],
+          "enable_live_veo": model_catalog["defaults"]["enable_live_veo"],
+      },
       "thought_summary": thought_summary,
       "remote_live_used": bool(remote_reply),
       "subagent": subagent_route,
@@ -2825,6 +2843,7 @@ def _build_variants_for_subject(
     image_4_title: str = "",
     image_4_caption: str = "",
     generated_video_svg_url: str | None = None,
+    generated_video_mp4_url: str | None = None,
     video_model_used: str | None = None,
     video_title: str = "",
     video_script: str = "",
@@ -2852,7 +2871,7 @@ def _build_variants_for_subject(
           " Google Creative Asset Studio."
       )
   )[:90]
-  v_title = video_title or f"Video 1 — {subject_label} Veo 2 Commercial"
+  v_title = video_title or f"Video 1 — {subject_label} Veo Motion Ad"
   v_script = video_script or (
       f"Scene 1 (0–5s): Studio reveal of {subject_label} on a minimalist plinth"
       f" with {metric_badge} growth card. Scene 2 (5–10s): Dynamic camera orbit"
@@ -2975,11 +2994,12 @@ def _build_variants_for_subject(
           "image_url": generated_video_svg_url or hero_img,
           "generated_image_url": generated_video_svg_url or hero_img,
           "generated_video_svg_url": generated_video_svg_url,
+          "generated_video_mp4_url": generated_video_mp4_url,
           "video_embed_url": video_embed_url,
           "video_model_used": v_model,
           "image_model_used": v_model,
           "video_script": v_script,
-          "caption": f"Veo 2 16:9 Motion Ad · {v_script[:95]}...",
+          "caption": f"Veo 16:9 Motion Ad · {v_script[:95]}...",
       },
       {
           "id": "Video_Vertical_9x16_Variant2",
@@ -2998,11 +3018,12 @@ def _build_variants_for_subject(
           "image_url": generated_video_svg_url or hero_img,
           "generated_image_url": generated_video_svg_url or hero_img,
           "generated_video_svg_url": generated_video_svg_url,
+          "generated_video_mp4_url": generated_video_mp4_url,
           "video_embed_url": video_embed_url,
           "video_model_used": v_model,
           "image_model_used": v_model,
           "video_script": v_script,
-          "caption": f"Veo 2 9:16 Vertical Shorts/Reels · {v_script[:85]}...",
+          "caption": f"Veo 9:16 Vertical Shorts/Reels · {v_script[:85]}...",
       },
       {
           "id": "Text_Headline_1",
@@ -3215,6 +3236,10 @@ async def process_asset_studio_prompt(
     selected_templates: Sequence[str] | None = None,
     uploaded_references: Sequence[Any] | None = None,
     use_live_gemini: bool = True,
+    gemini_model: str | None = None,
+    image_model: str | None = None,
+    veo_model: str | None = None,
+    enable_live_veo: bool = False,
 ) -> dict[str, Any]:
   """Runs Demo Scenario 2 (`Creative Asset Studio`) through the ADK & A2UI pipeline."""
   if selected_templates is not None:
@@ -3294,7 +3319,22 @@ async def process_asset_studio_prompt(
   generated_image_url: str | None = None
   image_model_used: str | None = None
   generated_video_svg_url: str | None = None
+  generated_video_mp4_url: str | None = None
   video_model_used: str | None = None
+  veo_notice = ""
+  model_catalog = get_available_model_catalog()
+  selected_gemini_model = (gemini_model or "").strip() or model_catalog[
+      "defaults"
+  ]["gemini"]
+  selected_image_model = (image_model or "").strip() or model_catalog[
+      "defaults"
+  ]["image"]
+  selected_veo_model = (veo_model or "").strip() or model_catalog["defaults"][
+      "veo"
+  ]
+  effective_live_veo = bool(
+      enable_live_veo or model_catalog["defaults"]["enable_live_veo"]
+  )
   video_title = ""
   video_script = ""
   video_embed_url = "https://www.youtube.com/embed/bTqVqk7FSmY?rel=0"
@@ -3398,6 +3438,10 @@ async def process_asset_studio_prompt(
         ad_format=ad_format,
         brand_guideline=brand_guideline,
         language=language,
+        gemini_model=selected_gemini_model,
+        image_model=selected_image_model,
+        veo_model=selected_veo_model,
+        enable_live_veo=effective_live_veo,
     )
     if live_res and isinstance(live_res.get("llm_fields"), dict):
       lf = live_res["llm_fields"]
@@ -3411,7 +3455,9 @@ async def process_asset_studio_prompt(
       )
       image_model_used = live_res.get("image_model_used")
       generated_video_svg_url = live_res.get("generated_video_svg_url")
+      generated_video_mp4_url = live_res.get("generated_video_mp4_url")
       video_model_used = live_res.get("video_model_used")
+      veo_notice = str(live_res.get("veo_notice") or "")
       live_compliance_checks = live_res.get("live_compliance_checks")
       campaign_name = str(lf.get("campaign_name") or campaign_name)
       subject_label = str(lf.get("subject_label") or subject_label)
@@ -3534,6 +3580,7 @@ async def process_asset_studio_prompt(
       image_4_title=image_4_title,
       image_4_caption=image_4_caption,
       generated_video_svg_url=generated_video_svg_url,
+      generated_video_mp4_url=generated_video_mp4_url,
       video_model_used=video_model_used,
       video_title=video_title,
       video_script=video_script,
@@ -3681,8 +3728,16 @@ async def process_asset_studio_prompt(
       "model_used": model_used,
       "backend_mode": backend_mode,
       "backend_notice": backend_notice,
+      "veo_notice": veo_notice,
       "live_gemini_configured": bool(backend_status["configured"]),
       "live_gemini_used": live_used,
+      "model_catalog": model_catalog,
+      "selected_models": {
+          "gemini": selected_gemini_model,
+          "image": selected_image_model,
+          "veo": selected_veo_model,
+          "enable_live_veo": effective_live_veo,
+      },
       "thought_summary": thought_summary,
       "subagent": (
           "MarketingOrchestrator -> CreativeAgent (ImageConceptAgent +"
@@ -4388,11 +4443,14 @@ HTML_PAGE = """<!DOCTYPE html>
             <span class="material-icons-outlined" style="font-size:17px;">arrow_upward</span>
           </button>
         </form>
-        <div style="display:flex;align-items:center;justify-content:space-between;font-size:10.5px;color:var(--muted);margin-top:4px;padding:0 4px;">
-          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#0b57d0;font-weight:500;">
-            <input type="checkbox" id="liveGeminiToggleExplore" checked onchange="document.getElementById('liveGeminiToggle').checked = this.checked;" />
-            Call Live Gemini Model (google-genai / Vertex AI · gemini-2.5-flash)
-          </label>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:10.5px;color:var(--muted);margin-top:6px;padding:0 4px;">
+          <div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#0b57d0;font-weight:500;">
+              <input type="checkbox" id="liveGeminiToggleExplore" checked onchange="document.getElementById('liveGeminiToggle').checked = this.checked;" />
+              Live Gemini Backend
+            </label>
+            <select id="exploreGeminiModelSelect" onchange="handleModelSelectChange('gemini', this)" title="Select Gemini model (latest 3.x / 2.5 or custom model ID)" style="border:1px solid #d3e3fd;background:#f8fafd;color:#0b57d0;border-radius:99px;padding:2px 8px;font-size:10.5px;font-weight:600;cursor:pointer;"></select>
+          </div>
           <span>Trends Agent · A2UI v0.9 Harness</span>
         </div>
       </div>
@@ -4445,12 +4503,15 @@ HTML_PAGE = """<!DOCTYPE html>
               <span class="material-icons-outlined" style="font-size:16px;">arrow_upward</span>
             </button>
           </form>
-          <div style="display:flex;align-items:center;justify-content:space-between;font-size:10.5px;color:var(--muted);margin-top:6px;padding:0 4px;">
-            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#0b57d0;font-weight:500;">
-              <input type="checkbox" id="liveGeminiToggle" checked onchange="document.getElementById('liveGeminiToggleExplore').checked = this.checked;" />
-              Live Gemini Backend (google-genai / Vertex AI)
-            </label>
-            <span id="activeGeminiModelFooter">Model: gemini-2.5-flash</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:10.5px;color:var(--muted);margin-top:6px;padding:0 4px;">
+            <div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#0b57d0;font-weight:500;">
+                <input type="checkbox" id="liveGeminiToggle" checked onchange="document.getElementById('liveGeminiToggleExplore').checked = this.checked;" />
+                Live Gemini Backend
+              </label>
+              <select id="splitGeminiModelSelect" onchange="handleModelSelectChange('gemini', this)" title="Select Gemini model (latest 3.x / 2.5 or custom model ID)" style="border:1px solid #d3e3fd;background:#f8fafd;color:#0b57d0;border-radius:99px;padding:2px 8px;font-size:10.5px;font-weight:600;cursor:pointer;"></select>
+            </div>
+            <span id="activeGeminiModelFooter">Model: gemini-3.8-flash</span>
           </div>
         </div>
       </div>
@@ -4613,6 +4674,11 @@ HTML_PAGE = """<!DOCTYPE html>
     let s2UploadVersionDropdownOpen = false;
     let s2AiLabelEnabled = true;
     let s2FeedbackState = {};
+    let modelCatalog = null;
+    let selectedGeminiModel = 'gemini-3.8-flash';
+    let selectedImageModel = 'gemini-3.1-flash-image';
+    let selectedVeoModel = 'veo-3.1-fast-generate-001';
+    let s2EnableLiveVeo = false;
     let activeInspectScenario = 'scenario1';
     let scenarioTab = 'about';
     let canvasMode = 'scenario';
@@ -4652,7 +4718,62 @@ HTML_PAGE = """<!DOCTYPE html>
         badge.style.color = '#b06000';
         badge.style.borderColor = '#fde293';
         badge.textContent = '● Local Demo Mode (No API Key)';
-        badge.title = data.backend_notice || 'Export GEMINI_API_KEY or GOOGLE_CLOUD_PROJECT for live Gemini 2.5 calls.';
+        badge.title = data.backend_notice || 'Export GEMINI_API_KEY or GOOGLE_CLOUD_PROJECT for live Gemini calls.';
+      }
+    }
+
+    function buildModelOptionsHtml(entries, selectedId) {
+      const list = Array.isArray(entries) ? entries.slice() : [];
+      if (selectedId && !list.some(item => item.id === selectedId)) {
+        list.unshift({id: selectedId, label: `${selectedId} (Custom)`});
+      }
+      const opts = list.map(item =>
+        `<option value="${escapeHtml(item.id)}" ${item.id === selectedId ? 'selected' : ''}>${escapeHtml(item.label || item.id)}</option>`
+      ).join('');
+      return opts + '<option value="__custom__">+ Custom model ID…</option>';
+    }
+
+    function syncScenario1ModelSelects() {
+      const entries = (modelCatalog && modelCatalog.gemini) || [
+        {id: selectedGeminiModel, label: selectedGeminiModel}
+      ];
+      const optsHtml = buildModelOptionsHtml(entries, selectedGeminiModel);
+      ['exploreGeminiModelSelect', 'splitGeminiModelSelect'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = optsHtml;
+      });
+    }
+
+    function handleModelSelectChange(kind, selectEl) {
+      if (!selectEl) return;
+      let val = selectEl.value;
+      if (val === '__custom__') {
+        const placeholder = kind === 'gemini'
+          ? 'gemini-4-hydrogen'
+          : (kind === 'image' ? 'gemini-3-pro-image' : 'veo-3.1-generate-001');
+        const entered = window.prompt(`Enter any Google GenAI ${kind} model ID (e.g. ${placeholder}):`, '');
+        if (!entered || !entered.trim()) {
+          syncScenario1ModelSelects();
+          if (assetStudioData) renderAssetStudioView();
+          return;
+        }
+        val = entered.trim();
+        if (modelCatalog && Array.isArray(modelCatalog[kind])) {
+          if (!modelCatalog[kind].some(item => item.id === val)) {
+            modelCatalog[kind].unshift({id: val, label: `${val} (Custom)`});
+          }
+        }
+      }
+      if (kind === 'gemini') {
+        selectedGeminiModel = val;
+        syncScenario1ModelSelects();
+      } else if (kind === 'image') {
+        selectedImageModel = val;
+      } else if (kind === 'veo') {
+        selectedVeoModel = val;
+      }
+      if (assetStudioData && document.getElementById('assetStudioView').style.display !== 'none') {
+        renderAssetStudioView();
       }
     }
 
@@ -4664,6 +4785,15 @@ HTML_PAGE = """<!DOCTYPE html>
         if (currentData.asset_studio_bundle) {
           assetStudioData = currentData.asset_studio_bundle;
         }
+        if (currentData.model_catalog) {
+          modelCatalog = currentData.model_catalog;
+          const defs = modelCatalog.defaults || {};
+          if (defs.gemini) selectedGeminiModel = defs.gemini;
+          if (defs.image) selectedImageModel = defs.image;
+          if (defs.veo) selectedVeoModel = defs.veo;
+          s2EnableLiveVeo = Boolean(defs.enable_live_veo);
+        }
+        syncScenario1ModelSelects();
         document.getElementById('expandedCountLabel').textContent = currentData.expanded_count;
         updateBackendStatusBadge(currentData);
         renderExploreTrendsGrid();
@@ -4820,6 +4950,7 @@ HTML_PAGE = """<!DOCTYPE html>
             prompt: promptText,
             profile: currentData ? currentData.profile : null,
             use_live_gemini: useLive,
+            gemini_model: selectedGeminiModel,
             a2ui_action: a2uiAction
           })
         });
@@ -5557,30 +5688,41 @@ HTML_PAGE = """<!DOCTYPE html>
         h = 490;
       }
       if (variantObj && variantObj.kind === 'video') {
+        const videoMp4Url = variantObj.generated_video_mp4_url || '';
         const videoSvgUrl = variantObj.generated_video_svg_url || imageUrl;
-        const vModel = variantObj.video_model_used || imageModelUsed || 'veo-2.0-generate-001';
+        const vModel = variantObj.video_model_used || imageModelUsed || selectedVeoModel;
         const vScript = variantObj.video_script || '';
         const ytEmbed = variantObj.video_embed_url || '';
         const flagsCnt = variantObj.flags_count || 3;
         const sugCnt = variantObj.suggestions_count || 2;
+        const veoNote = (assetStudioData && assetStudioData.veo_notice) || '';
         return `
           <div style="display:flex;flex-direction:column;gap:12px;">
             <div style="position:relative;border-radius:16px;overflow:hidden;border:1px solid ${hasFlags ? '#f28b82' : '#dadce0'};background:#0d1527;box-shadow:0 8px 24px rgba(0,0,0,0.08);">
-              ${videoSvgUrl ? `
-                <img src="${videoSvgUrl}" alt="${subject} Veo 2 Video Ad" style="width:100%;max-height:360px;object-fit:cover;display:block;" />
-              ` : ''}
-              <div style="position:absolute;top:12px;left:12px;background:rgba(15,23,42,0.85);color:#fff;padding:5px 12px;border-radius:99px;font-size:11.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;">
+              ${videoMp4Url ? `
+                <video controls autoplay loop muted playsinline style="width:100%;max-height:360px;display:block;background:#000;">
+                  <source src="${videoMp4Url}" type="video/mp4" />
+                </video>
+              ` : (videoSvgUrl ? `
+                <img src="${videoSvgUrl}" alt="${escapeHtml(subject)} Veo Video Ad" style="width:100%;max-height:360px;object-fit:cover;display:block;" />
+              ` : '')}
+              <div style="position:absolute;top:12px;left:12px;background:rgba(15,23,42,0.85);color:#fff;padding:5px 12px;border-radius:99px;font-size:11.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;pointer-events:none;">
                 <span class="material-icons-outlined" style="font-size:15px;color:#8ab4f8;">videocam</span>
-                🎬 Live Video Model: ${vModel} · SynthID
+                🎬 Video Model: ${escapeHtml(vModel)} · SynthID
               </div>
-              <div style="position:absolute;top:12px;right:12px;background:${hasFlags ? '#fce8e6' : '#e6f4ea'};color:${hasFlags ? '#c5221f' : '#137333'};border:1px solid ${hasFlags ? '#f28b82' : '#81c995'};padding:4px 12px;border-radius:99px;font-size:11.5px;font-weight:700;">
+              <div style="position:absolute;top:12px;right:12px;background:${hasFlags ? '#fce8e6' : '#e6f4ea'};color:${hasFlags ? '#c5221f' : '#137333'};border:1px solid ${hasFlags ? '#f28b82' : '#81c995'};padding:4px 12px;border-radius:99px;font-size:11.5px;font-weight:700;pointer-events:none;">
                 ${hasFlags ? `⚠️ ${flagsCnt} Critical · ${sugCnt} Suggestion Flags` : '✓ Brand Safe · Aligned'}
               </div>
             </div>
+            ${veoNote && !videoMp4Url ? `
+              <div style="background:#fef7e0;border:1px solid #fde293;border-radius:10px;padding:8px 12px;font-size:11.5px;color:#8a4b00;">
+                <strong>Veo MP4 Notice:</strong> ${escapeHtml(veoNote)} (Showing animated storyboard fallback.)
+              </div>
+            ` : ''}
             ${vScript ? `
               <div style="background:#f8fafd;border:1px solid #d3e3fd;border-radius:12px;padding:10px 14px;font-size:12px;line-height:1.5;color:#1f1f1f;">
-                <div style="font-weight:600;color:#0b57d0;margin-bottom:4px;">🎬 Gemini + Veo 2 Generated 3-Scene Storyboard & Script</div>
-                <div>${vScript}</div>
+                <div style="font-weight:600;color:#0b57d0;margin-bottom:4px;">🎬 Gemini + Veo 3-Scene Storyboard & Script</div>
+                <div>${escapeHtml(vScript)}</div>
               </div>
             ` : ''}
             ${ytEmbed ? `
@@ -5747,7 +5889,11 @@ HTML_PAGE = """<!DOCTYPE html>
             language: s2SelectedLanguage,
             selected_templates: Array.from(s2SelectedTemplates),
             uploaded_references: s2UploadedRefs,
-            use_live_gemini: useLive
+            use_live_gemini: useLive,
+            gemini_model: selectedGeminiModel,
+            image_model: selectedImageModel,
+            veo_model: selectedVeoModel,
+            enable_live_veo: s2EnableLiveVeo
           })
         });
         parsedData = await res.json();
@@ -5814,7 +5960,11 @@ HTML_PAGE = """<!DOCTYPE html>
             language: s2SelectedLanguage,
             selected_templates: Array.from(s2SelectedTemplates),
             uploaded_references: s2UploadedRefs,
-            use_live_gemini: true
+            use_live_gemini: true,
+            gemini_model: selectedGeminiModel,
+            image_model: selectedImageModel,
+            veo_model: selectedVeoModel,
+            enable_live_veo: s2EnableLiveVeo
           })
         });
         parsedData = await res.json();
@@ -6217,6 +6367,33 @@ HTML_PAGE = """<!DOCTYPE html>
                       References Attached: <strong>${s2UploadedRefs.length}</strong>
                     </span>
                   ` : ''}
+                </div>
+
+                <!-- Model Selection Strip (Latest Gemini, Imagen / Gemini Image & Veo) -->
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px;padding:10px 12px;background:#f8fafd;border:1px solid #d3e3fd;border-radius:12px;font-size:11.5px;">
+                  <span style="font-weight:600;color:#0b57d0;">Models:</span>
+                  <label style="display:inline-flex;align-items:center;gap:4px;">
+                    <span style="color:var(--muted);">Gemini</span>
+                    <select id="s2GeminiModelSelect" onchange="handleModelSelectChange('gemini', this)" style="border:1px solid #dadce0;background:#fff;border-radius:99px;padding:4px 10px;font-size:11.5px;font-weight:500;cursor:pointer;">
+                      ${buildModelOptionsHtml((modelCatalog && modelCatalog.gemini) || [], selectedGeminiModel)}
+                    </select>
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:4px;">
+                    <span style="color:var(--muted);">Image</span>
+                    <select id="s2ImageModelSelect" onchange="handleModelSelectChange('image', this)" style="border:1px solid #dadce0;background:#fff;border-radius:99px;padding:4px 10px;font-size:11.5px;font-weight:500;cursor:pointer;">
+                      ${buildModelOptionsHtml((modelCatalog && modelCatalog.image) || [], selectedImageModel)}
+                    </select>
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:4px;">
+                    <span style="color:var(--muted);">Veo</span>
+                    <select id="s2VeoModelSelect" onchange="handleModelSelectChange('veo', this)" style="border:1px solid #dadce0;background:#fff;border-radius:99px;padding:4px 10px;font-size:11.5px;font-weight:500;cursor:pointer;">
+                      ${buildModelOptionsHtml((modelCatalog && modelCatalog.veo) || [], selectedVeoModel)}
+                    </select>
+                  </label>
+                  <label title="Calls client.aio.models.generate_videos() when live credentials are exported (~45-90s). Unchecked uses fast Gemini-directed storyboard." style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:#0b57d0;font-weight:500;margin-left:auto;">
+                    <input type="checkbox" id="s2LiveVeoToggle" ${s2EnableLiveVeo ? 'checked' : ''} onchange="s2EnableLiveVeo = this.checked;" />
+                    Live Veo MP4
+                  </label>
                 </div>
 
                 <!-- Composer Control Bar -->
@@ -6767,6 +6944,7 @@ class InteractiveDemoHandler(http.server.BaseHTTPRequestHandler):
         use_remote = bool(req_json.get("use_remote_stream_assist", False))
         use_live_gemini = bool(req_json.get("use_live_gemini", True))
         a2ui_action = req_json.get("a2ui_action")
+        gemini_model = req_json.get("gemini_model")
 
         result = asyncio.run(
             process_campaign_prompt(
@@ -6776,12 +6954,14 @@ class InteractiveDemoHandler(http.server.BaseHTTPRequestHandler):
                 use_live_gemini=use_live_gemini,
                 a2ui_action=a2ui_action,
                 ground_resources=True,
+                gemini_model=gemini_model,
             )
         )
         elapsed_s = time.monotonic() - started_at
         print(
             f"[POST /api/chat] prompt={prompt[:80]!r}"
             f" live_req={use_live_gemini} mode={result.get('backend_mode')}"
+            f" gemini={result.get('selected_models', {}).get('gemini')}"
             f" macro={result.get('active_macro')}"
             f" trend={result.get('profile', {}).get('trend_name', '')!r}"
             f" ({elapsed_s:.2f}s)",
@@ -6822,12 +7002,19 @@ class InteractiveDemoHandler(http.server.BaseHTTPRequestHandler):
                 selected_templates=req_json.get("selected_templates"),
                 uploaded_references=req_json.get("uploaded_references"),
                 use_live_gemini=use_live_gemini,
+                gemini_model=req_json.get("gemini_model"),
+                image_model=req_json.get("image_model"),
+                veo_model=req_json.get("veo_model"),
+                enable_live_veo=bool(req_json.get("enable_live_veo", False)),
             )
         )
         elapsed_s = time.monotonic() - started_at
+        sel = result.get("selected_models") or {}
         print(
             f"[POST /api/asset_studio] prompt={prompt[:80]!r}"
             f" live_req={use_live_gemini} mode={result.get('backend_mode')}"
+            f" gemini={sel.get('gemini')} image={sel.get('image')}"
+            f" veo={sel.get('veo')} live_veo={sel.get('enable_live_veo')}"
             f" subject={result.get('subject', '')!r} ({elapsed_s:.2f}s)",
             flush=True,
         )
@@ -6895,6 +7082,7 @@ def main() -> None:
   args = parser.parse_args()
 
   backend_status = get_genai_backend_status()
+  model_defs = get_available_model_catalog()["defaults"]
   _CACHED_INITIAL_PAYLOAD_BYTES = _build_initial_payload_bytes(
       ground_resources=False, use_live_s2=False
   )
@@ -6910,6 +7098,12 @@ def main() -> None:
       print(
           f"Backend Mode: {backend_status['label']} —"
           f" {backend_status['detail']}",
+          flush=True,
+      )
+      print(
+          f"Default Models: Gemini={model_defs['gemini']} |"
+          f" Image={model_defs['image']} | Veo={model_defs['veo']}"
+          f" (Live Veo MP4={model_defs['enable_live_veo']})",
           flush=True,
       )
       server.serve_forever()
@@ -6930,6 +7124,12 @@ def main() -> None:
       print(
           f"Backend Mode: {backend_status['label']} —"
           f" {backend_status['detail']}",
+          flush=True,
+      )
+      print(
+          f"Default Models: Gemini={model_defs['gemini']} |"
+          f" Image={model_defs['image']} | Veo={model_defs['veo']}"
+          f" (Live Veo MP4={model_defs['enable_live_veo']})",
           flush=True,
       )
       server.serve_forever()

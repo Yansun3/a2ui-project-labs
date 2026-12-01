@@ -32,10 +32,10 @@ emit **60–130+ low-level layout primitives** per turn. This lab demonstrates t
 User Prompt / Inbound A2UI Action
               │
               ▼
-  MarketingOrchestrator (Google ADK LlmAgent · gemini-2.5-flash)
+  MarketingOrchestrator (Google ADK LlmAgent · Gemini 3.8 Flash / configurable)
   ├── TrendExplorer        -> TrendExplanationCanvas / TopTrendsBoard
   ├── PersonaResearcher    -> PersonaInsightsCard
-  ├── AssetGenerator       -> AssetStudioCanvas / CreativeBriefCard (Imagen 3 + Veo 2)
+  ├── AssetGenerator       -> AssetStudioCanvas / CreativeBriefCard (Imagen 4 / Gemini Image + Veo 3.1)
   ├── AssetReviewer        -> 12-Point Brand & Legal Compliance Audit
   ├── CampaignOptimizer    -> CampaignOptimizationPanel (MMM)
   └── AssetUploader        -> Activation & 82-Language Localization Handoff
@@ -123,9 +123,12 @@ Open **http://localhost:8895** in your browser.
     **Audience**, **Product**, and **Categories** across 10 curated signals with
     30-day sparklines, or click any trend card (such as *Lego Dragon Ball
     Shenron Set*).
-2.  **Custom Free-Text Prompt**: Type any new topic into the left chat bar
-    (e.g., `"Analyze the Matcha Espresso Tonic trend"`) to dynamically generate
-    a new `TrendExplanationCanvas` surface.
+2.  **Custom Free-Text Prompt & Model Picker**: Pick any supported Gemini model
+    (`gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-argon`,
+    `gemini-4-carbon`, `gemini-3.6-flash`, `gemini-3.1-pro-preview`,
+    `gemini-2.5-flash`, or `+ Custom model ID…`) in the prompt bar, then type
+    any topic (e.g., `"Analyze the Matcha Espresso Tonic trend"`) to dynamically
+    generate a new `TrendExplanationCanvas` surface.
 3.  **About Tab & Sources Drawer**: Inspect curated YouTube reviews, executive
     **Summary**, **Key identifiers**, **User participation**, **Audience
     profile**, **Timeline**, and the expandable 6-source citation drawer
@@ -138,13 +141,17 @@ Open **http://localhost:8895** in your browser.
 ### Scenario 2 — Creative Asset Studio & 12-Point Compliance (`AssetStudioCanvas`)
 
 1.  Switch to **Scenario 2: Creative Asset Studio** from the walkthrough bar.
-2.  **Guided Multi-Condition Composer**: Choose from **15 Ad Format Schemas**
-    (`Demand Gen (single image)`, `Performance Max`, `Display Ad`,
-    `Youtube Video Script`, etc.), **20 Brand Guidelines**, **4 Aspect-Ratio
-    Safe-Zone Templates** (`1.91:1`, `1:1`, `4:5`, `9:16`), visual
-    **References**, and **82 Supported Languages**, then click **Generate**.
+2.  **Guided Multi-Condition Composer & Model Selectors**: Choose from **15 Ad
+    Format Schemas** (`Demand Gen (single image)`, `Performance Max`,
+    `Display Ad`, `Youtube Video Script`, etc.), **20 Brand Guidelines**, **4
+    Aspect-Ratio Safe-Zone Templates** (`1.91:1`, `1:1`, `4:5`, `9:16`), visual
+    **References**, **82 Supported Languages**, and independent **Gemini**,
+    **Image** (Imagen 4 / Gemini Native Image), and **Veo** model pickers (plus
+    an opt-in **Live Veo MP4** toggle and `+ Custom model ID…` entry), then
+    click **Generate**.
 3.  **Preview & Variant Grid**: Inspect generated multi-ratio image variants,
-    video storyboards, and character-validated ad headlines/descriptions.
+    animated video storyboards or live Veo MP4 previews, and character-validated
+    ad headlines/descriptions.
 4.  **3-Tab Governance Inspector (`Compliance`, `Versions`, `Details`)**: Review
     the **12-Point Brand & Legal Compliance Audit** (`Claims Check`,
     `Ads Claims`, `IP, Likeness, & Third-Party Allusions`, `Imagery`,
@@ -178,10 +185,10 @@ curl -s -X POST http://localhost:8895/api/asset_studio \
 
 ## Optional: Enable Live Gemini, Imagen, Veo & YouTube APIs
 
-To generate live LLM responses, studio images (`imagen-3.0-generate-002`),
-animated video storyboards (`veo-2.0-generate-001`), and live YouTube search
-grounding, export **either** a Gemini API key or Vertex AI credentials before
-starting `interactive_demo.py`:
+To generate live LLM responses, studio images (**Imagen 4** or **Gemini Native
+Image**), animated video storyboards or live **Veo 3.1** MP4 clips, and live
+YouTube search grounding, export **either** a Gemini API key or Vertex AI
+credentials before starting `interactive_demo.py`:
 
 ### Option A — Google AI Studio API Key (Fastest)
 
@@ -200,13 +207,54 @@ export GOOGLE_CLOUD_LOCATION="us-central1"
 python interactive_demo.py --port=8895
 ```
 
+### Selecting the Latest Gemini, Imagen / Gemini Image & Veo Models
+
+You can switch models live in the browser UI (each dropdown also includes
+**`+ Custom model ID…`** for newly released models) or configure startup
+defaults via environment variables. Automatic fallback cascades ensure requests
+degrade cleanly if a preview model is unavailable for your key or region:
+
+-   **Gemini (`GEMINI_MODEL`, default `gemini-3.8-flash`)**: Supports
+    `gemini-3.8-flash`, the **Gemini 4** lineup (`gemini-4-hydrogen`,
+    `gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`), `gemini-3.6-flash`,
+    `gemini-3.1-pro-preview`, `gemini-2.5-flash`, or any custom Gemini model ID.
+-   **Image Generation (`IMAGEN_MODEL`, default `gemini-3.1-flash-image`)**:
+    Supports **Gemini Native Image** (`gemini-3.1-flash-image`,
+    `gemini-3-pro-image` via `generate_content` with
+    `response_modalities=["IMAGE", "TEXT"]` — works on both Google AI Studio and
+    Vertex AI), **Imagen 4** (`imagen-4.0-generate-001`,
+    `imagen-4.0-fast-generate-001`, `imagen-4.0-ultra-generate-001` via
+    `generate_images` on Vertex AI), and Imagen 3 legacy fallbacks.
+-   **Video Generation (`VEO_MODEL`, default `veo-3.1-fast-generate-001`)**:
+    Supports **Veo 3.1 GA** (`veo-3.1-fast-generate-001`,
+    `veo-3.1-generate-001`, `veo-3.1-lite-generate-001`),
+    `veo-3.0-generate-001`, and `veo-2.0-generate-001`. To keep interactive
+    turns fast by default, Scenario 2 renders a Gemini-directed animated
+    storyboard; check **Live Veo MP4** in the Studio toolbar (or export
+    `ENABLE_LIVE_VEO=1`) to invoke live `generate_videos` MP4 synthesis with
+    in-browser HTML5 `<video>` playback.
+
+```bash
+# Example: pin latest Gemini 4, Gemini 3 Pro Image / Imagen 4, and Veo 3.1 GA
+export GEMINI_MODEL="gemini-4-hydrogen"
+export IMAGEN_MODEL="gemini-3-pro-image"       # or imagen-4.0-generate-001 on Vertex AI
+export VEO_MODEL="veo-3.1-fast-generate-001"   # or veo-3.1-generate-001
+export ENABLE_LIVE_VEO=1
+python interactive_demo.py --port=8895
+```
+
 ### Environment Variables Reference
 
 Variable                                                                     | Required? | Default                        | Purpose
 :--------------------------------------------------------------------------- | :-------- | :----------------------------- | :------
-`GEMINI_API_KEY` (or `GOOGLE_API_KEY`)                                       | Optional  | *(unset)*                      | Enables live Gemini 2.5 / Imagen 3 / Veo 2 via Google AI Studio
+`GEMINI_API_KEY` (or `GOOGLE_API_KEY`)                                       | Optional  | *(unset)*                      | Enables live Gemini / Gemini Image / Veo via Google AI Studio
 `GOOGLE_CLOUD_PROJECT`                                                       | Optional  | *(unset)*                      | Enables live Vertex AI calls when `GEMINI_API_KEY` is unset
 `GOOGLE_CLOUD_LOCATION`                                                      | Optional  | `us-central1`                  | Vertex AI region for live model calls and deployment
+`GEMINI_MODEL`                                                               | Optional  | `gemini-3.8-flash`             | Default Gemini model ID (overridable in UI or via `deploy_agent.py --model`)
+`GEMINI_PRO_MODEL`                                                           | Optional  | `gemini-4-argon`               | Pro/reasoning-tier Gemini fallback model ID in the cascade
+`IMAGEN_MODEL`                                                               | Optional  | `gemini-3.1-flash-image`       | Default Gemini Native Image or Vertex AI Imagen 4 (`imagen-4.0-generate-001`) model ID
+`VEO_MODEL`                                                                  | Optional  | `veo-3.1-fast-generate-001`    | Default Veo 3.1 / 3.0 / 2.0 video generation model ID
+`ENABLE_LIVE_VEO`                                                            | Optional  | `false`                        | Set to `1`/`true` to run live Veo `generate_videos` MP4 synthesis by default in Scenario 2
 `YOUTUBE_API_KEY`                                                            | Optional  | *(unset)*                      | Enables live YouTube Data API v3 video grounding
 `PORT`                                                                       | Optional  | `8895`                         | HTTP port for `interactive_demo.py` (overridden by `--port`)
 `A2UI_METADATA_PATH`                                                         | Optional  | `<tempdir>/a2ui_metadata.json` | Per-turn A2UI client capabilities metadata file
@@ -246,7 +294,8 @@ standard public Google Cloud APIs.
 python deploy_agent.py \
   --project=<YOUR_PROJECT_ID> \
   --location=us-central1 \
-  --staging_bucket=gs://<YOUR_PROJECT_ID>-agent-staging
+  --staging_bucket=gs://<YOUR_PROJECT_ID>-agent-staging \
+  --model=gemini-3.8-flash
 ```
 
 Copy the numeric `<REASONING_ENGINE_ID>` printed at the end of
