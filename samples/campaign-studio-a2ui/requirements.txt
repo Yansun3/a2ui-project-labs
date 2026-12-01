@@ -1,0 +1,15 @@
+# Core runtime (local interactive demo, A2UI v0.9 macros, and test suite)
+google-adk[a2a]>=1.0.0
+google-genai>=1.0.0
+a2ui-agent-sdk>=0.7.0
+a2a-sdk>=0.3.11
+pydantic>=2.0.0
+jsonschema>=4.20.0
+requests>=2.31.0
+
+# Optional: Vertex AI Agent Engine / Gemini Enterprise deployment & MCP simulator
+google-cloud-aiplatform[agent_engines,adk]>=1.90.0
+google-auth>=2.29.0
+mcp<2.0.0
+fastapi>=0.110.0
+uvicorn>=0.28.0
