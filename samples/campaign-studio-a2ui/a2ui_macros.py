@@ -1,4 +1,4 @@
-"""A2UI v0.9 Macro Transformer Engine and Campaign Studio Macro Catalog.
+"""A2UI v1.0 Macro Transformer Engine and Campaign Studio Macro Catalog.
 
 Implements the A2UI Macros specification (`@macro`, `MacroExpander`,
 `transform_to_inference_catalog`, and `transform_to_transport`) alongside
@@ -23,18 +23,19 @@ import pydantic
 # Maximum nested macro expansion depth before raising RecursionError.
 MAX_EXPANSION_DEPTH = 16
 
+A2UI_PROTOCOL_VERSION = "1.0"
 COMPOSITE_CATALOG_URL = (
-    "https://www.gstatic.com/vertexaisearch/a2ui/v0_9/"
+    "https://www.gstatic.com/vertexaisearch/a2ui/v1_0/"
     "gemini_enterprise_composite_catalog.json"
 )
-COMMON_TYPES_URL = "https://a2ui.org/specification/v0_9/common_types.json"
+COMMON_TYPES_URL = "https://a2ui.org/specification/v1_0/common_types.json"
 
 
 # ---------------------------------------------------------------------------
-# 1. A2UI v0.9 Fluent Component Builder Core & Flattener
+# 1. A2UI v1.0 Fluent Component Builder Core & Flattener
 # ---------------------------------------------------------------------------
 class BuilderBaseModel(pydantic.BaseModel):
-  """Base Pydantic model for A2UI v0.9 fluent component builders."""
+  """Base Pydantic model for A2UI v1.0 fluent component builders."""
 
   model_config = pydantic.ConfigDict(
       extra="forbid",
@@ -46,18 +47,24 @@ class BuilderBaseModel(pydantic.BaseModel):
 class DataBinding(BuilderBaseModel):
   """Dynamic reference to a JSON Pointer path in the client data model."""
 
-  path: str
+  path: str = pydantic.Field(
+      serialization_alias="@path",
+      validation_alias=pydantic.AliasChoices("@path", "path"),
+  )
 
 
 class FunctionCall(BuilderBaseModel):
-  """Client-side function invocation in A2UI v0.9."""
+  """Client-side function invocation in A2UI v1.0."""
 
-  call: str
+  call: str = pydantic.Field(
+      serialization_alias="@call",
+      validation_alias=pydantic.AliasChoices("@call", "call"),
+  )
   args: dict[str, Any] = pydantic.Field(default_factory=dict)
-  return_type: str | None = pydantic.Field(
+  catalog_id: str | None = pydantic.Field(
       default=None,
-      serialization_alias="returnType",
-      validation_alias=pydantic.AliasChoices("return_type", "returnType"),
+      serialization_alias="catalogId",
+      validation_alias=pydantic.AliasChoices("catalog_id", "catalogId"),
   )
 
 
@@ -66,6 +73,11 @@ class ActionEvent(BuilderBaseModel):
 
   name: str
   context: dict[str, Any] | None = None
+  user_message: str | DataBinding | FunctionCall | None = pydantic.Field(
+      default=None,
+      serialization_alias="userMessage",
+      validation_alias=pydantic.AliasChoices("user_message", "userMessage"),
+  )
 
 
 class Action(BuilderBaseModel):
@@ -88,17 +100,19 @@ class Action(BuilderBaseModel):
 
 
 class AccessibilityAttributes(BuilderBaseModel):
-  """Accessibility attributes for A2UI components."""
+  """Accessibility attributes for A2UI v1.0 components."""
 
   label: str | DataBinding | FunctionCall | None = None
   description: str | DataBinding | FunctionCall | None = None
+  live: Literal["off", "polite", "assertive"] | None = None
+  hidden: bool | DataBinding | FunctionCall | None = None
 
 
 class CheckRule(BuilderBaseModel):
   """Reactive validation check rule."""
 
   condition: bool | DataBinding | FunctionCall
-  message: str
+  message: str | None = None
 
 
 class IdAllocator:
@@ -156,7 +170,7 @@ class FlattenContext:
 
 
 class ComponentBuilderNode(BuilderBaseModel):
-  """Base class for all A2UI component builder nodes."""
+  """Base class for all A2UI v1.0 component builder nodes."""
 
   model_config = pydantic.ConfigDict(
       extra="allow",
@@ -166,6 +180,23 @@ class ComponentBuilderNode(BuilderBaseModel):
 
   component: str = ""
   id: str | None = None
+  catalog_id: str | None = pydantic.Field(
+      default=None,
+      serialization_alias="@catalogId",
+      validation_alias=pydantic.AliasChoices(
+          "catalog_id", "@catalogId", "catalogId"
+      ),
+  )
+  accessibility: AccessibilityAttributes | None = pydantic.Field(
+      default=None,
+      serialization_alias="@accessibility",
+      validation_alias=pydantic.AliasChoices("accessibility", "@accessibility"),
+  )
+  metadata: dict[str, Any] | None = pydantic.Field(
+      default=None,
+      serialization_alias="@metadata",
+      validation_alias=pydantic.AliasChoices("metadata", "@metadata"),
+  )
 
   def flatten(self, prefix: str | None = None) -> list[dict[str, Any]]:
     """Flattens this component subtree into post-order wire dictionaries."""
@@ -341,14 +372,14 @@ def flatten_component_tree(
 
 
 # ---------------------------------------------------------------------------
-# 2. A2UI v0.9 Basic & Gemini Enterprise Composite Component Builders
+# 2. A2UI v1.0 Basic & Gemini Enterprise Composite Component Builders
 # ---------------------------------------------------------------------------
 class Text(ComponentBuilderNode):
   """Basic Catalog Text component."""
 
   component: Literal["Text"] = "Text"
   text: DynamicString
-  variant: str | None = "body"
+  variant: Literal["caption", "body"] | None = "body"
 
 
 class Row(ComponentBuilderNode):
@@ -616,7 +647,7 @@ class MacroSpec:
 
 
 def _annotation_to_json_schema(annotation: Any) -> dict[str, Any]:
-  """Synthesizes an A2UI v0.9 JSON Schema fragment from a Python annotation."""
+  """Synthesizes an A2UI v1.0 JSON Schema fragment from a Python annotation."""
   if annotation is inspect.Parameter.empty or annotation is Any:
     return {
         "$ref": f"{COMMON_TYPES_URL}#/$defs/DynamicValue",
@@ -865,9 +896,13 @@ def _coerce_arg(value: Any, annotation: Any) -> Any:
       return value
 
   if isinstance(value, dict):
-    if set(value.keys()) == {"path"} and isinstance(value.get("path"), str):
-      return DataBinding(path=value["path"])
-    if "call" in value and isinstance(value.get("call"), str):
+    if set(value.keys()) in ({"@path"}, {"path"}):
+      path_val = value.get("@path", value.get("path"))
+      if isinstance(path_val, str):
+        return DataBinding(path=path_val)
+    if ("@call" in value and isinstance(value.get("@call"), str)) or (
+        "call" in value and isinstance(value.get("call"), str)
+    ):
       return FunctionCall.model_validate(value)
 
   return value
@@ -886,7 +921,7 @@ class MacroExpander:
     Args:
       macros: Sequence of `@macro`-decorated functions, or `None` for an empty
         registry.
-      catalog: Optional base A2UI v0.9 JSON Schema catalog dictionary, or `None`
+      catalog: Optional base A2UI v1.0 JSON Schema catalog dictionary, or `None`
         to start with an empty component catalog.
     """
     self._macros: dict[str, MacroSpec] = {}
@@ -924,6 +959,7 @@ class MacroExpander:
       A new catalog dictionary containing the macro component definitions.
     """
     result = copy.deepcopy(self._catalog)
+    result.setdefault("protocolVersion", A2UI_PROTOCOL_VERSION)
     base_components = dict(result.get("components", {}))
     if passthrough_components is not None:
       allowed = set(passthrough_components)
@@ -1052,22 +1088,21 @@ class MacroExpander:
     if not isinstance(payload, Mapping):
       return payload
 
-    if "updateComponents" in payload and isinstance(
-        payload["updateComponents"], Mapping
-    ):
-      envelope = copy.deepcopy(dict(payload))
-      update_block = dict(envelope["updateComponents"])
-      raw_components = update_block.get("components", [])
-      if isinstance(raw_components, list):
-        expanded_list: list[dict[str, Any]] = []
-        for comp in raw_components:
-          if isinstance(comp, Mapping):
-            expanded_list.extend(self.expand_component_dict(comp))
-          else:
-            expanded_list.append(comp)
-        update_block["components"] = expanded_list
-      envelope["updateComponents"] = update_block
-      return envelope
+    for block_key in ("createSurface", "updateComponents"):
+      if block_key in payload and isinstance(payload[block_key], Mapping):
+        envelope = copy.deepcopy(dict(payload))
+        block = dict(envelope[block_key])
+        raw_components = block.get("components")
+        if isinstance(raw_components, list):
+          expanded_list: list[dict[str, Any]] = []
+          for comp in raw_components:
+            if isinstance(comp, Mapping):
+              expanded_list.extend(self.expand_component_dict(comp))
+            else:
+              expanded_list.append(comp)
+          block["components"] = expanded_list
+        envelope[block_key] = block
+        return envelope
 
     if "component" in payload:
       return self.expand_component_dict(payload)
@@ -1202,7 +1237,7 @@ def TrendExplanationCanvas(  # pylint: disable=invalid-name
   header_bar = MaterialRow(
       justify="spaceBetween",
       align="center",
-      style={"borderBottom": "1px solid #e5e7eb", "padding": "14px 24px"},
+      style={"border": "1px solid #e5e7eb", "padding": "14px 24px"},
       children=[
           MaterialRow(
               align="center",
@@ -2192,7 +2227,7 @@ def CampaignStudioShell(  # pylint: disable=invalid-name
 
   Composes `CampaignOverviewBoard`, `TopTrendsBoard`, `PersonaInsightsCard`,
   `CreativeBriefCard`, `AssetApprovalCard`, and `CampaignOptimizationPanel`
-  into a single declarative macro that expands into 130+ primitive A2UI v0.9
+  into a single declarative macro that expands into 130+ primitive A2UI v1.0
   components.
 
   Args:
@@ -2217,7 +2252,7 @@ def CampaignStudioShell(  # pylint: disable=invalid-name
   header_bar = MaterialRow(
       justify="spaceBetween",
       align="center",
-      style={"borderBottom": "1px solid #e5e7eb", "padding": "14px 24px"},
+      style={"border": "1px solid #e5e7eb", "padding": "14px 24px"},
       children=[
           MaterialRow(
               align="center",
@@ -2338,7 +2373,7 @@ def AssetStudioCanvas(  # pylint: disable=invalid-name
         " constraints."
     ),
 ) -> ComponentBuilderNode:
-  """Demo Scenario 2 Creative Asset Studio (`Create & Review Assets`) A2UI v0.9 Canvas.
+  """Demo Scenario 2 Creative Asset Studio (`Create & Review Assets`) A2UI v1.0 Canvas.
 
   Expands a single declarative `AssetStudioCanvas` macro node into a complete
   Creative Asset Studio surface featuring the multi-ratio variant preview,
@@ -2367,7 +2402,7 @@ def AssetStudioCanvas(  # pylint: disable=invalid-name
   header_bar = MaterialRow(
       justify="spaceBetween",
       align="center",
-      style={"borderBottom": "1px solid #dadce0", "padding": "14px 24px"},
+      style={"border": "1px solid #dadce0", "padding": "14px 24px"},
       children=[
           MaterialRow(
               align="center",

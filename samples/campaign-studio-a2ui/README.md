@@ -1,7 +1,7 @@
-# Marketing Campaign Studio & Asset Studio (A2UI v0.9 Macros + Gemini Enterprise)
+# Marketing Campaign Studio & Asset Studio (A2UI v1.0 Macros + Gemini Enterprise)
 
 > **Experimental Lab Sample** — Provided for demonstration, learning, and
-> prototyping with **A2UI v0.9 Macros**, **Google ADK**, **Google GenAI**, and
+> prototyping with **A2UI v1.0 Macros**, **Google ADK**, **Google GenAI**, and
 > **Gemini Enterprise**. Runs locally in under 2 minutes with **zero API keys**,
 > and optionally connects to live Gemini, Imagen, Veo, YouTube Data API v3, and
 > Vertex AI Agent Engine + Gemini Enterprise.
@@ -10,7 +10,7 @@
 
 ## What This Demo Shows
 
-Raw A2UI v0.9 surfaces for complex enterprise dashboards often require an LLM to
+Raw A2UI v1.0 surfaces for complex enterprise dashboards often require an LLM to
 emit **60–130+ low-level layout primitives** per turn. This lab demonstrates the
 **A2UI Declarative Macro pattern** (`@macro` + `MacroExpander` in
 `a2ui_macros.py`):
@@ -19,13 +19,13 @@ emit **60–130+ low-level layout primitives** per turn. This lab demonstrates t
     `TrendExplanationCanvas`, `AssetStudioCanvas`, or `CampaignStudioShell`) via
     `emit_a2ui`.
 2.  `MacroExpander.transform_to_transport()` deterministically compiles that
-    1-node macro into validated A2UI v0.9 primitive components (`Canvas`,
+    1-node macro into validated A2UI v1.0 primitive components (`Canvas`,
     `MaterialTabs`, `MaterialCard`, `VegaChart`, `MaterialGridList`,
     `MaterialTable`) targeting the publicly hosted Gemini Enterprise Composite
     Catalog
-    (`https://www.gstatic.com/vertexaisearch/a2ui/v0_9/gemini_enterprise_composite_catalog.json`).
+    (`https://www.gstatic.com/vertexaisearch/a2ui/v1_0/gemini_enterprise_composite_catalog.json`).
 3.  `separate_a2ui_data_from_text` splits conversational prose (`TextPart`) from
-    validated A2UI payloads (`application/json+a2ui`) for streaming into the
+    validated A2UI payloads (`application/a2ui+json`) for streaming into the
     bundled interactive web app or Gemini Enterprise `streamAssist`.
 
 ```text
@@ -42,8 +42,8 @@ User Prompt / Inbound A2UI Action
               │
               ▼
   A2UI Macro Compiler (a2ui_macros.py · MacroExpander + emit_a2ui)
-  ├── 1-Node @macro Input -> Validated A2UI v0.9 Composite Catalog Components
-  └── separate_a2ui_data_from_text -> TextPart + InlineData (application/json+a2ui)
+  ├── 1-Node @macro Input -> Validated A2UI v1.0 Composite Catalog Components
+  └── separate_a2ui_data_from_text -> TextPart + InlineData (application/a2ui+json)
               │
               ├──▶ Local Web Demo (interactive_demo.py on http://localhost:8895)
               └──▶ Optional: Vertex AI Agent Engine -> Gemini Enterprise (streamAssist)
@@ -83,7 +83,7 @@ python test_pipeline.py
 **Expected output:**
 
 ```text
-=== All Scenario 1 & 2 and A2UI v0.9 Macro Tests Passed! ===
+=== All Scenario 1 & 2 and A2UI v1.0 Macro Tests Passed! ===
 ```
 
 ### 4. Verify the Deployment Manifest (Dry Run)
@@ -108,7 +108,7 @@ python interactive_demo.py --port=8895
 **Expected output:**
 
 ```text
-Serving Campaign Studio A2UI v0.9 Macro Interactive Demo on http://[::]:8895 (dual-stack IPv6/IPv4)
+Serving Campaign Studio A2UI v1.0 Macro Interactive Demo on http://[::]:8895 (dual-stack IPv6/IPv4)
 ```
 
 Open **http://localhost:8895** in your browser.
@@ -315,11 +315,11 @@ python setup_discovery_engine.py \
 ```
 
 This creates the Discovery Engine OAuth authorization resource and registers the
-A2A endpoint advertising the A2UI v0.9 extension
-(`https://a2ui.org/a2a-extension/a2ui/v0.9`) with the public composite catalog
+A2A endpoint advertising the A2UI v1.0 extension
+(`https://a2ui.org/a2a-extension/a2ui/v1.0`) with the public composite catalog
 URL.
 
-### Step 3: Verify A2UI v0.9 Streaming via `streamAssist`
+### Step 3: Verify A2UI v1.0 Streaming via `streamAssist`
 
 ```bash
 python verify_stream_assist.py \
@@ -346,14 +346,14 @@ trend search tools (`retrieve_trending_searches`, `retrieve_top_searches`,
 ```text
 ├── README.md                                # Setup, walkthrough, and deployment guide
 ├── requirements.txt                         # Public PyPI dependencies
-├── a2ui_macros.py                           # A2UI v0.9 @macro engine & 10 Campaign/Asset Studio macros
+├── a2ui_macros.py                           # A2UI v1.0 @macro engine & 10 Campaign/Asset Studio macros
 ├── deploy_agent.py                          # ADK multi-agent orchestrator, emit_a2ui, grounding & Vertex AI deploy
 ├── interactive_demo.py                      # Standalone Scenario 1 & Scenario 2 interactive web server
 ├── test_pipeline.py                         # Unit, macro conformance, dry-run & live HTTP integration tests
 ├── mock_mcp_server.py                       # Optional FastMCP sample trends tool server
 ├── setup_discovery_engine.py                # OAuth 2.0 & Discovery Engine Remote Agent registration
-├── verify_stream_assist.py                  # Discovery Engine StreamAssist A2UI v0.9 verification prober
-├── gemini_enterprise_composite_catalog.json # Local copy of the public A2UI v0.9 composite catalog schema
+├── verify_stream_assist.py                  # Discovery Engine StreamAssist A2UI v1.0 verification prober
+├── gemini_enterprise_composite_catalog.json # Local copy of the public A2UI v1.0 composite catalog schema
 ├── config/
 │   └── agent_card.json                      # A2A Agent Card specification
 └── skills/
@@ -372,7 +372,7 @@ trend search tools (`retrieve_trending_searches`, `retrieve_top_searches`,
     GCP project. Full Vertex AI deployment requires
     `pip install "google-cloud-aiplatform[agent_engines,adk]>=1.90.0"`.
 -   **Using outside Gemini Enterprise**: The macros emit components from the
-    publicly hosted Gemini Enterprise v0.9 Composite Catalog (`Canvas`,
+    publicly hosted Gemini Enterprise v1.0 Composite Catalog (`Canvas`,
     `MaterialTabs`, `MaterialCard`, `VegaChart`, `MaterialGridList`,
     `MaterialTable`). They render natively inside Gemini Enterprise and inside
     the bundled `interactive_demo.py` client. To render inside a standalone

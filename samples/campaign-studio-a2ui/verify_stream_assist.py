@@ -1,4 +1,4 @@
-"""Verification prober for Discovery Engine StreamAssist API with A2UI v0.9."""
+"""Verification prober for Discovery Engine StreamAssist API with A2UI v1.0."""
 
 import argparse
 import base64
@@ -85,22 +85,32 @@ def main():
             try:
               decoded = base64.b64decode(b64_val).decode("utf-8")
               parsed = json.loads(decoded)
-              print(
-                  f"  [A2UI InlineData ({mime})]: Version="
-                  f" {parsed.get('version')}"
-              )
-              if "createSurface" in parsed:
-                print(f"    createSurface: {parsed['createSurface']}")
-              if "updateComponents" in parsed:
-                comps = parsed["updateComponents"].get("components", [])
+              a2ui_messages = parsed if isinstance(parsed, list) else [parsed]
+              for msg in a2ui_messages:
                 print(
-                    f"    updateComponents: {len(comps)} components rendered"
+                    f"  [A2UI InlineData ({mime})]: Version="
+                    f" {msg.get('version')}"
                 )
-              if "updateDataModel" in parsed:
-                print(
-                    "    updateDataModel data keys:"
-                    f" {list(parsed['updateDataModel'].get('data', {}).keys())}"
-                )
+                if "createSurface" in msg:
+                  cs = msg["createSurface"]
+                  print(f"    createSurface: {cs}")
+                  if isinstance(cs.get("components"), list):
+                    print(
+                        "    createSurface inline components:"
+                        f" {len(cs['components'])} components rendered"
+                    )
+                if "updateComponents" in msg:
+                  comps = msg["updateComponents"].get("components", [])
+                  print(
+                      f"    updateComponents: {len(comps)} components rendered"
+                  )
+                if "updateDataModel" in msg:
+                  udm = msg["updateDataModel"]
+                  val = udm.get("value")
+                  if val is None:
+                    val = udm.get("data")
+                  keys = list(val.keys()) if isinstance(val, dict) else []
+                  print(f"    updateDataModel value keys: {keys}")
             except Exception as e:
               print(f"  [Decode Error]: {e}")
   except urllib.error.HTTPError as e:

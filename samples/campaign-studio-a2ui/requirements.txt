@@ -1,4 +1,4 @@
-# Core runtime (local interactive demo, A2UI v0.9 macros, and test suite)
+# Core runtime (local interactive demo, A2UI v1.0 macros, and test suite)
 google-adk[a2a]>=1.0.0
 google-genai>=1.0.0
 a2ui-agent-sdk>=0.7.0

@@ -1,4 +1,4 @@
-"""Interactive Campaign Studio & Creative Asset Studio Demo (A2UI v0.9).
+"""Interactive Campaign Studio & Creative Asset Studio Demo (A2UI v1.0).
 
 Implements:
 - Demo Scenario 1 ("Lego Dragon Ball Shenron Set" Trend Discovery & Deep-Dive
@@ -39,7 +39,9 @@ from google.adk.models import llm_response as adk_llm_response  # pylint: disabl
 from google.genai import types  # pylint: disable=g-import-not-at-top,wrong-import-position
 
 A2UI_METADATA_PATH = deploy_agent.A2UI_METADATA_PATH
+A2UI_PROTOCOL_VERSION = a2ui_macros.A2UI_PROTOCOL_VERSION
 A2UI_STREAM_MIME_TYPE = deploy_agent.A2UI_STREAM_MIME_TYPE
+ADK_A2UI_MIME_TYPE = deploy_agent.ADK_A2UI_MIME_TYPE
 A2aTaskBridge = deploy_agent.A2aTaskBridge
 AD_FORMAT_SCHEMAS = deploy_agent.AD_FORMAT_SCHEMAS
 AVAILABLE_MODEL_CATALOG = deploy_agent.AVAILABLE_MODEL_CATALOG
@@ -1956,17 +1958,17 @@ def _route_subagent_and_tab(prompt: str) -> tuple[int, str, str]:
 def build_trend_explanation_macro_payload(
     profile: Mapping[str, Any], active_tab_index: int = 0
 ) -> list[dict[str, Any]]:
-  """Builds the 1-node `TrendExplanationCanvas` A2UI v0.9 macro payload."""
+  """Builds the 1-node `TrendExplanationCanvas` A2UI v1.0 macro payload."""
   return [
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "createSurface": {
               "surfaceId": "trend-explanation-surface",
               "catalogId": COMPOSITE_CATALOG_URL,
           },
       },
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "updateComponents": {
               "surfaceId": "trend-explanation-surface",
               "components": [{
@@ -1988,7 +1990,7 @@ def build_trend_explanation_macro_payload(
           },
       },
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "updateDataModel": {
               "surfaceId": "trend-explanation-surface",
               "value": {
@@ -2057,17 +2059,17 @@ def build_trend_explanation_macro_payload(
 def build_macro_payload_from_profile(
     profile: Mapping[str, Any], active_tab_index: int = 0
 ) -> list[dict[str, Any]]:
-  """Builds the 1-node `CampaignStudioShell` A2UI v0.9 macro payload."""
+  """Builds the 1-node `CampaignStudioShell` A2UI v1.0 macro payload."""
   return [
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "createSurface": {
               "surfaceId": "campaign-studio-surface",
               "catalogId": COMPOSITE_CATALOG_URL,
           },
       },
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "updateComponents": {
               "surfaceId": "campaign-studio-surface",
               "components": [{
@@ -2090,7 +2092,7 @@ def build_macro_payload_from_profile(
           },
       },
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "updateDataModel": {
               "surfaceId": "campaign-studio-surface",
               "value": {
@@ -2260,7 +2262,7 @@ async def process_campaign_prompt(
     use_remote_stream_assist: If True, also queries Discovery Engine
       `streamAssist` when credentials exist.
     use_live_gemini: If True, synthesizes bespoke creative using Gemini.
-    a2ui_action: Optional inbound A2UI v0.9 action event triggered from Canvas.
+    a2ui_action: Optional inbound A2UI v1.0 action event triggered from Canvas.
     deployment_key: Reference deployment profile key.
     ground_resources: If True, grounds YouTube videos and web articles even when
       `use_live_gemini` is False.
@@ -2269,7 +2271,7 @@ async def process_campaign_prompt(
   Returns:
     Dictionary containing the routed sub-agent, active tab index, updated
     campaign profile, A2A task session metadata, 1-node macro input payload,
-    and expanded A2UI v0.9 wire payload.
+    and expanded A2UI v1.0 wire payload.
   """
   base_profile = copy.deepcopy(
       dict(current_profile or CAMPAIGN_PROFILES["lego_shenron"])
@@ -2456,7 +2458,7 @@ async def process_campaign_prompt(
   expanded_payload = None
   for part in parts:
     inline = getattr(part, "inline_data", None)
-    if inline and inline.mime_type == "application/json+a2ui":
+    if inline and inline.mime_type == ADK_A2UI_MIME_TYPE:
       expanded_payload = json.loads(inline.data.decode("utf-8"))
       break
 
@@ -2524,7 +2526,7 @@ async def process_campaign_prompt(
       "adk_parts_summary": [
           {
               "type": (
-                  "DataPart (application/json+a2ui)"
+                  f"DataPart ({ADK_A2UI_MIME_TYPE})"
                   if getattr(p, "inline_data", None)
                   else "TextPart"
               ),
@@ -3079,7 +3081,7 @@ def _build_variants_for_subject(
 def build_asset_studio_macro_payload(
     asset_state: Mapping[str, Any], active_tab_index: int = 0
 ) -> list[dict[str, Any]]:
-  """Builds the 1-node `AssetStudioCanvas` A2UI v0.9 macro payload."""
+  """Builds the 1-node `AssetStudioCanvas` A2UI v1.0 macro payload."""
   variants = asset_state.get("variants", [])
   selected = (
       variants[2] if len(variants) > 2 else (variants[0] if variants else {})
@@ -3091,14 +3093,14 @@ def build_asset_studio_macro_payload(
 
   return [
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "createSurface": {
               "surfaceId": "asset-studio-surface",
               "catalogId": COMPOSITE_CATALOG_URL,
           },
       },
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "updateComponents": {
               "surfaceId": "asset-studio-surface",
               "components": [{
@@ -3139,7 +3141,7 @@ def build_asset_studio_macro_payload(
           },
       },
       {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "updateDataModel": {
               "surfaceId": "asset-studio-surface",
               "value": {
@@ -3291,7 +3293,7 @@ async def process_asset_studio_prompt(
       f" '{ad_format}' variants for '{prompt}' ({language}).\n"
       "3. ComplianceReviewAgent evaluated all 12 Brand & Legal"
       " compliance dimensions and compiled the 1-node `AssetStudioCanvas`"
-      " A2UI v0.9 macro via `emit_a2ui`."
+      " A2UI v1.0 macro via `emit_a2ui`."
   )
   model_used = (
       "Local Demo Mode (Deterministic A2UI Macro)"
@@ -3756,7 +3758,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Campaign Studio & Creative Asset Studio — A2UI v0.9 Macro Demo</title>
+  <title>Campaign Studio & Creative Asset Studio — A2UI v1.0 Macro Demo</title>
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/icon?family=Material+Icons+Outlined" rel="stylesheet">
   <style>
@@ -4451,7 +4453,7 @@ HTML_PAGE = """<!DOCTYPE html>
             </label>
             <select id="exploreGeminiModelSelect" onchange="handleModelSelectChange('gemini', this)" title="Select Gemini model (latest 3.x / 2.5 or custom model ID)" style="border:1px solid #d3e3fd;background:#f8fafd;color:#0b57d0;border-radius:99px;padding:2px 8px;font-size:10.5px;font-weight:600;cursor:pointer;"></select>
           </div>
-          <span>Trends Agent · A2UI v0.9 Harness</span>
+          <span>Trends Agent · A2UI v1.0 Harness</span>
         </div>
       </div>
     </div>
@@ -4569,7 +4571,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <div style="background:#d3e3fd;color:#041e49;padding:7px 22px;font-size:12px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #a8c7fa;">
         <div style="display:flex;align-items:center;gap:8px;">
           <span class="material-icons-outlined" style="font-size:16px;">info</span>
-          <span><strong>Creative Asset Studio:</strong> Multi-Ratio Generation &amp; 12-Point Compliance Review (<code>google-genai</code> + <code>AssetStudioCanvas</code> A2UI v0.9 Macro)</span>
+          <span><strong>Creative Asset Studio:</strong> Multi-Ratio Generation &amp; 12-Point Compliance Review (<code>google-genai</code> + <code>AssetStudioCanvas</code> A2UI v1.0 Macro)</span>
         </div>
         <div style="display:flex;align-items:center;gap:6px;">
           <span style="font-weight:600;margin-right:4px;">Scenario 2 Flow:</span>
@@ -5042,7 +5044,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <span style="font-size:10.5px;${badgeStyle}padding:2px 7px;border-radius:99px;font-weight:600;">${escapeHtml(data.model_used)}</span>
             </div>
             <div style="font-size:11px;font-family:'Roboto Mono',monospace;background:#f0f4f9;color:#0b57d0;padding:5px 9px;border-radius:8px;margin-bottom:8px;">
-              ${escapeHtml(data.subagent)} · emit_a2ui (${escapeHtml(data.a2ui_protocol.emit_a2ui_mime_type)}) → ${data.expanded_count} A2UI v0.9 nodes
+              ${escapeHtml(data.subagent)} · emit_a2ui (${escapeHtml(data.a2ui_protocol.emit_a2ui_mime_type)}) → ${data.expanded_count} A2UI v1.0 nodes
             </div>
             ${backendNoticeBlock}
             ${thoughtBlock}
@@ -5436,7 +5438,7 @@ HTML_PAGE = """<!DOCTYPE html>
           container.innerHTML = `
             <div>
               ${switcherBar}
-              <h3 style="margin-top:0;">Lowered A2UI v0.9 Wire Payload (${targetBundle.expanded_count} Primitive Components)</h3>
+              <h3 style="margin-top:0;">Lowered A2UI v1.0 Wire Payload (${targetBundle.expanded_count} Primitive Components)</h3>
               <p style="font-size:13px;color:var(--muted);">
                 <code>MacroExpander.transform_to_transport()</code> expands <code>${targetBundle.active_macro}</code> in &lt;2ms into standard Gemini Enterprise composite catalog primitives (<code>Canvas</code>, <code>MaterialTabs</code>, <code>MaterialCard</code>, <code>VegaChart</code>, <code>MaterialGridList</code>, <code>MaterialTable</code>):
               </p>
@@ -6511,7 +6513,7 @@ HTML_PAGE = """<!DOCTYPE html>
                     </div>
                   ` : ''}
                   <div style="font-size:11px;font-family:'Roboto Mono',monospace;color:#0b57d0;margin-bottom:8px;">
-                    ${d.subagent} → ${d.expanded_count} A2UI v0.9 nodes
+                    ${d.subagent} → ${d.expanded_count} A2UI v1.0 nodes
                   </div>
                   <div style="font-size:12.5px;line-height:1.5;color:#1f1f1f;white-space:pre-line;margin-bottom:10px;">${d.reply}</div>
                   <a href="${d.brand_spec.policy_url}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:#0b57d0;font-weight:600;text-decoration:none;margin-bottom:10px;">
@@ -6868,7 +6870,7 @@ def _build_initial_payload_bytes(
 
 
 class InteractiveDemoHandler(http.server.BaseHTTPRequestHandler):
-  """HTTP handler serving the Campaign Studio A2UI v0.9 Macro demo."""
+  """HTTP handler serving the Campaign Studio A2UI v1.0 Macro demo."""
 
   def _send_bytes(
       self, status: int, content_type: str, body: bytes, head_only: bool = False
@@ -7070,7 +7072,7 @@ def main() -> None:
   global _CACHED_INITIAL_PAYLOAD_BYTES
   parser = argparse.ArgumentParser(
       description=(
-          "Run the interactive Campaign Studio A2UI v0.9 Macro demo server."
+          "Run the interactive Campaign Studio A2UI v1.0 Macro demo server."
       )
   )
   parser.add_argument(
@@ -7090,7 +7092,7 @@ def main() -> None:
   try:
     with ReusableTCPServer(("::", args.port), InteractiveDemoHandler) as server:
       print(
-          "Serving Campaign Studio A2UI v0.9 Macro Interactive Demo on"
+          "Serving Campaign Studio A2UI v1.0 Macro Interactive Demo on"
           f" http://localhost:{args.port} (dual-stack IPv6/IPv4"
           f" [::]:{args.port})",
           flush=True,
@@ -7117,7 +7119,7 @@ def main() -> None:
         ("0.0.0.0", args.port), InteractiveDemoHandler
     ) as server:
       print(
-          "Serving Campaign Studio A2UI v0.9 Macro Interactive Demo on"
+          "Serving Campaign Studio A2UI v1.0 Macro Interactive Demo on"
           f" http://localhost:{args.port} (IPv4 0.0.0.0:{args.port})",
           flush=True,
       )

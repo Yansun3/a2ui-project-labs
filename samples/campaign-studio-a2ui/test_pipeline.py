@@ -1,4 +1,4 @@
-"""Unit tests for A2UI v0.9 Macros, ADK Streaming, and Demo Scenarios 1 & 2."""
+"""Unit tests for A2UI v1.0 Macros, ADK Streaming, and Demo Scenarios 1 & 2."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ except ImportError:
   convert_genai_part_to_a2a_part = None
   HAVE_ADK_A2A_CONVERTER = False
 
+AccessibilityAttributes = a2ui_macros.AccessibilityAttributes
 Action = a2ui_macros.Action
 ActionEvent = a2ui_macros.ActionEvent
 Button = a2ui_macros.Button
@@ -42,6 +43,7 @@ Card = a2ui_macros.Card
 Child = a2ui_macros.Child
 Column = a2ui_macros.Column
 DynamicString = a2ui_macros.DynamicString
+FunctionCall = a2ui_macros.FunctionCall
 MacroExpander = a2ui_macros.MacroExpander
 Text = a2ui_macros.Text
 macro = a2ui_macros.macro
@@ -99,7 +101,7 @@ async def test_basic_separation() -> None:
   for part in processed.content.parts:
     inline = getattr(part, "inline_data", None)
     if inline:
-      assert inline.mime_type == "application/json+a2ui"
+      assert inline.mime_type == A2UI_STREAM_MIME_TYPE
       if HAVE_ADK_A2A_CONVERTER and convert_genai_part_to_a2a_part is not None:
         a2a_part = convert_genai_part_to_a2a_part(part)
         if a2a_part:
@@ -123,9 +125,9 @@ async def test_multiple_blocks() -> None:
   parts = processed.content.parts
   assert len(parts) == 5
   assert parts[0].text == "First analysis:"
-  assert parts[1].inline_data.mime_type == "application/json+a2ui"
+  assert parts[1].inline_data.mime_type == A2UI_STREAM_MIME_TYPE
   assert parts[2].text == "Middle commentary:"
-  assert parts[3].inline_data.mime_type == "application/json+a2ui"
+  assert parts[3].inline_data.mime_type == A2UI_STREAM_MIME_TYPE
   assert parts[4].text == "Final conclusion."
 
 
@@ -134,7 +136,7 @@ async def test_invalid_a2ui_rejection() -> None:
   invalid_a2ui = """```json
 [
   {
-    "version": "v0.9",
+    "version": "1.0",
     "invalidMessageType": {
       "foo": "bar"
     }
@@ -156,7 +158,7 @@ async def test_invalid_a2ui_rejection() -> None:
 
 
 def test_direct_validation() -> None:
-  """Verifies direct schema validation on valid and invalid A2UI payloads."""
+  """Verifies direct A2UI v1.0 schema validation on valid & invalid payloads."""
   clean_json_str = (
       TEMPLATE_1_JSON.strip()
       .removeprefix("```json")
@@ -166,18 +168,54 @@ def test_direct_validation() -> None:
   valid_data = json.loads(clean_json_str)
   validate_a2ui_payload(valid_data)
 
-  invalid_payload = [
-      {"version": "v0.9", "unsupportedMessage": {"surfaceId": "surf1"}}
+  invalid_cases = [
+      [{"version": "1.0", "unsupportedMessage": {"surfaceId": "surf1"}}],
+      # Legacy v0.9 version must be rejected under v1.0 validation.
+      [
+          {
+              "version": "v0.9",
+              "createSurface": {
+                  "surfaceId": "surf1",
+                  "catalogId": COMPOSITE_CATALOG_URL,
+              },
+          }
+      ],
+      # Removed v0.9 `theme` property on createSurface must be rejected.
+      [
+          {
+              "version": "1.0",
+              "createSurface": {
+                  "surfaceId": "surf1",
+                  "catalogId": COMPOSITE_CATALOG_URL,
+                  "theme": {"primaryColor": "#0b57d0"},
+              },
+          }
+      ],
+      # Reserved component name `Surface` must be rejected in v1.0.
+      [
+          {
+              "version": "1.0",
+              "updateComponents": {
+                  "surfaceId": "surf1",
+                  "components": [{"id": "root", "component": "Surface"}],
+              },
+          }
+      ],
+      # Missing required `value` key in v1.0 updateDataModel must be rejected.
+      [{"version": "1.0", "updateDataModel": {"surfaceId": "surf1"}}],
   ]
-  try:
-    validate_a2ui_payload(invalid_payload)
-    raise AssertionError("Expected validation to fail for unsupportedMessage")
-  except Exception:  # pylint: disable=broad-exception-caught
-    pass
+  for invalid_payload in invalid_cases:
+    try:
+      validate_a2ui_payload(invalid_payload)
+      raise AssertionError(
+          f"Expected validation to fail for payload: {invalid_payload!r}"
+      )
+    except ValueError:
+      pass
 
 
 def test_macro_conformance_behaviors() -> None:
-  """Verifies @macro schema generation and MacroExpander lowering."""
+  """Verifies @macro A2UI v1.0 schema generation and MacroExpander lowering."""
 
   @macro
   def LabeledCard(  # pylint: disable=invalid-name
@@ -195,9 +233,13 @@ def test_macro_conformance_behaviors() -> None:
     if isinstance(action_event, str):
       action_event = Action(event=ActionEvent(name=action_event))
     return Card(
+        accessibility=AccessibilityAttributes(
+            label="Labeled card", live="polite"
+        ),
+        metadata={"source": "macro-test"},
         child=Column(
             children=[
-                Text(text=title, variant="h3"),
+                Text(text=title, variant="body"),
                 body,
                 Button(
                     child=Text(text="Continue"),
@@ -205,11 +247,12 @@ def test_macro_conformance_behaviors() -> None:
                     variant="primary",
                 ),
             ]
-        )
+        ),
     )
 
   base_catalog = {
-      "catalogId": "https://a2ui.org/specification/v0_9/basic_catalog.json",
+      "protocolVersion": "1.0",
+      "catalogId": "https://a2ui.org/specification/v1_0/basic_catalog.json",
       "components": {
           "Text": {"type": "object"},
           "Column": {"type": "object"},
@@ -222,10 +265,11 @@ def test_macro_conformance_behaviors() -> None:
   inf_catalog = expander.transform_to_inference_catalog(
       passthrough_components=["Text"]
   )
+  assert inf_catalog["protocolVersion"] == "1.0"
   assert set(inf_catalog["components"].keys()) == {"Text", "LabeledCard"}
 
   envelope = {
-      "version": "v0.9",
+      "version": "1.0",
       "updateComponents": {
           "surfaceId": "main",
           "components": [
@@ -237,9 +281,14 @@ def test_macro_conformance_behaviors() -> None:
               {
                   "component": "LabeledCard",
                   "id": "card_1",
-                  "title": {"path": "/card/title"},
+                  "title": {"@path": "/card/title"},
                   "body": "ext_body",
-                  "action_event": "submit_card",
+                  "action_event": {
+                      "functionCall": {
+                          "@call": "openUrl",
+                          "args": {"url": "https://a2ui.org"},
+                      }
+                  },
               },
           ],
       },
@@ -249,7 +298,42 @@ def test_macro_conformance_behaviors() -> None:
   comp_by_id = {c["id"]: c for c in comps}
   assert "card_1" in comp_by_id
   assert comp_by_id["card_1"]["component"] == "Card"
+  assert comp_by_id["card_1"]["@accessibility"]["live"] == "polite"
+  assert comp_by_id["card_1"]["@metadata"] == {"source": "macro-test"}
   assert sum(1 for c in comps if c["id"] == "ext_body") == 1
+  bound_texts = [
+      c for c in comps if c["component"] == "Text" and isinstance(c["text"], dict)
+  ]
+  assert bound_texts and bound_texts[0]["text"] == {"@path": "/card/title"}
+  btn_nodes = [c for c in comps if c["component"] == "Button"]
+  assert btn_nodes[0]["action"]["functionCall"]["@call"] == "openUrl"
+  assert "returnType" not in btn_nodes[0]["action"]["functionCall"]
+
+  # Verify inline v1.0 createSurface.components macro expansion as well.
+  inline_surface = {
+      "version": "1.0",
+      "createSurface": {
+          "surfaceId": "inline-surf",
+          "catalogId": base_catalog["catalogId"],
+          "components": [
+              {
+                  "component": "Text",
+                  "id": "inline_body",
+                  "text": "Inline body",
+              },
+              {
+                  "component": "LabeledCard",
+                  "id": "root",
+                  "title": {"@path": "/inline/title"},
+                  "body": "inline_body",
+              },
+          ],
+      },
+  }
+  lowered_inline = expander.transform_to_transport(inline_surface)
+  inline_comps = lowered_inline["createSurface"]["components"]
+  assert any(c["id"] == "root" and c["component"] == "Card" for c in inline_comps)
+  assert not any(c["component"] == "LabeledCard" for c in inline_comps)
 
 
 async def test_demo_scenario_1_and_a2ui_integration() -> None:
@@ -301,6 +385,9 @@ async def test_demo_scenario_1_and_a2ui_integration() -> None:
   assert len(s1_comps) > 30
   assert s1_comps[-1]["id"] == "root"
   assert s1_comps[-1]["component"] == "Canvas"
+  s1_wire_str = json.dumps(lowered_scenario_1)
+  assert '"@path"' in s1_wire_str
+  assert '"borderBottom"' not in s1_wire_str
 
   # 3. Verify Scenario 1 prompt routing & click_trend inbound A2UI action
   s1_turn = await process_campaign_prompt(
@@ -383,6 +470,10 @@ async def test_demo_scenario_1_and_a2ui_integration() -> None:
         surfaces={"trend-explanation-surface": {"active_tab_index": 1}},
         metadata_path=meta_path,
     )
+    assert synced_meta["clientCapabilities"]["1.0"]["supportedCatalogIds"] == [
+        COMPOSITE_CATALOG_URL
+    ]
+    assert synced_meta["clientDataModel"]["version"] == "1.0"
     assert synced_meta["a2ui"]["supportedCatalogIds"] == [COMPOSITE_CATALOG_URL]
     read_back = read_a2ui_metadata_file(metadata_path=meta_path)
     assert (
@@ -414,6 +505,8 @@ async def test_demo_scenario_1_and_a2ui_integration() -> None:
       source_component_id="root__materialbutton_1",
       context={"trend_name": "Lego Dragon Ball Shenron Set"},
   )
+  assert action_step["payload"]["version"] == "1.0"
+  assert action_step["payload"]["action"]["timestamp"].endswith("Z")
   assert action_step["text"].startswith(INBOUND_UI_ACTION_PREFIX)
   converted_text = convert_a2ui_document_to_text(
       json.dumps(action_step["payload"]).encode("utf-8")
@@ -713,7 +806,7 @@ def main() -> None:
   test_model_catalog_and_cascade()
   test_deploy_dry_run_spec()
   test_interactive_demo_http_endpoints()
-  print("\n=== All Scenario 1 & 2 and A2UI v0.9 Macro Tests Passed! ===")
+  print("\n=== All Scenario 1 & 2 and A2UI v1.0 Macro Tests Passed! ===")
 
 
 if __name__ == "__main__":

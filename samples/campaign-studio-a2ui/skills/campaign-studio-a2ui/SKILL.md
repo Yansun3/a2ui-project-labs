@@ -1,10 +1,10 @@
 ---
 name: campaign-studio-a2ui
 description: >-
-  Renders interactive Campaign Studio Trend Discovery & Deep-Dive Analysis surfaces (TrendExplanationCanvas, TopTrendsBoard, TrendInsightCard), Creative Asset Studio & Compliance Review surfaces (AssetStudioCanvas), and a 6-tab Campaign Studio workspace (CampaignStudioShell, CampaignOverviewBoard, PersonaInsightsCard, CreativeBriefCard, AssetApprovalCard, CampaignOptimizationPanel) using A2UI v0.9 Macros and the composite component catalog. Use when a user asks to discover or explore cultural trends, inspect grounded source citations, view 30-day trend engagement velocity and ranked social video posts, generate multi-aspect-ratio ad variants across 82 languages, run a 12-point brand and legal compliance audit, draft a Master Campaign Brief, or run Marketing Mix Modeling (MMM) optimization. When NOT to use: Do NOT use for non-marketing tasks, plain-text code debugging, or environments where A2UI v0.9 capability metadata is unavailable.
+  Renders interactive Campaign Studio Trend Discovery & Deep-Dive Analysis surfaces (TrendExplanationCanvas, TopTrendsBoard, TrendInsightCard), Creative Asset Studio & Compliance Review surfaces (AssetStudioCanvas), and a 6-tab Campaign Studio workspace (CampaignStudioShell, CampaignOverviewBoard, PersonaInsightsCard, CreativeBriefCard, AssetApprovalCard, CampaignOptimizationPanel) using A2UI v1.0 Macros and the composite component catalog. Use when a user asks to discover or explore cultural trends, inspect grounded source citations, view 30-day trend engagement velocity and ranked social video posts, generate multi-aspect-ratio ad variants across 82 languages, run a 12-point brand and legal compliance audit, draft a Master Campaign Brief, or run Marketing Mix Modeling (MMM) optimization. When NOT to use: Do NOT use for non-marketing tasks, plain-text code debugging, or environments where A2UI v1.0 capability metadata is unavailable.
 ---
 
-# Campaign Studio & Creative Asset Studio A2UI v0.9 Macro Skill (`campaign-studio-a2ui`)
+# Campaign Studio & Creative Asset Studio A2UI v1.0 Macro Skill (`campaign-studio-a2ui`)
 
 ## 1. Per-Turn A2UI Capability & Surface Inspection
 
@@ -13,8 +13,8 @@ metadata (defaulting to `$TMPDIR/a2ui_metadata.json` or `A2UI_METADATA_PATH`).
 
 Before calling `emit_a2ui`:
 
-1.  Inspect `clientCapabilities["v0.9"].supportedCatalogIds` and verify that
-    `"https://www.gstatic.com/vertexaisearch/a2ui/v0_9/gemini_enterprise_composite_catalog.json"`
+1.  Inspect `clientCapabilities["1.0"].supportedCatalogIds` and verify that
+    `"https://www.gstatic.com/vertexaisearch/a2ui/v1_0/gemini_enterprise_composite_catalog.json"`
     is advertised by the client.
 2.  Inspect `clientDataModel.surfaces` to preserve existing Campaign Studio
     state across follow-up turns.
@@ -45,14 +45,14 @@ When a user clicks a trend card on the **Explore trends** dashboard
 ```json
 [
   {
-    "version": "v0.9",
+    "version": "1.0",
     "createSurface": {
       "surfaceId": "trend-explanation-surface",
-      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v0_9/gemini_enterprise_composite_catalog.json"
+      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v1_0/gemini_enterprise_composite_catalog.json"
     }
   },
   {
-    "version": "v0.9",
+    "version": "1.0",
     "updateComponents": {
       "surfaceId": "trend-explanation-surface",
       "components": [
@@ -81,14 +81,14 @@ languages, or automated brand and legal compliance review, emit the
 ```json
 [
   {
-    "version": "v0.9",
+    "version": "1.0",
     "createSurface": {
       "surfaceId": "asset-studio-surface",
-      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v0_9/gemini_enterprise_composite_catalog.json"
+      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v1_0/gemini_enterprise_composite_catalog.json"
     }
   },
   {
-    "version": "v0.9",
+    "version": "1.0",
     "updateComponents": {
       "surfaceId": "asset-studio-surface",
       "components": [
@@ -127,12 +127,12 @@ MMM**, emit the `CampaignStudioShell` macro via `emit_a2ui`.
         `uploadNewVersion`, `approveBrief`, `approveCreativeAsset`,
         `applyMmmOptimization`), `convert_a2ui_document_to_text` formats an
         inbound message prefixed with: `User interacted with UI:
-        \n{"version":"v0.9","action":{"name":"...","surfaceId":"...","context":{...}}}`
+        \n{"version":"1.0","action":{"name":"...","surfaceId":"...","sourceComponentId":"...","timestamp":"...","context":{...}}}`
     -   Route to the corresponding workflow stage, update `active_tab_index` and
         the data model, re-emit the updated surface via `emit_a2ui`, and
         summarize the action taken.
 2.  **Client Validation Errors (`VALIDATION_FAILED`)**:
     -   If the client responds with
-        `{"version":"v0.9","error":{"code":"VALIDATION_FAILED",...}}`, inspect
+        `{"version":"1.0","error":{"code":"VALIDATION_FAILED",...}}`, inspect
         the offending path, repair the component or data model field, and
         re-invoke `emit_a2ui`.

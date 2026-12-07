@@ -1,4 +1,4 @@
-"""Marketing Multi-Agent deployment with A2UI v0.9 Macros for Vertex AI."""
+"""Marketing Multi-Agent deployment with A2UI v1.0 Macros for Vertex AI."""
 
 from __future__ import annotations
 
@@ -52,19 +52,21 @@ except ImportError:
 try:
   from a2ui.core.validating.validator import A2uiValidator as CoreA2uiValidator  # pylint: disable=g-import-not-at-top
   from a2ui.schema.catalog import CatalogConfig  # pylint: disable=g-import-not-at-top
-  from a2ui.schema.common_modifiers import remove_strict_validation  # pylint: disable=g-import-not-at-top
-  from a2ui.schema.constants import VERSION_0_9  # pylint: disable=g-import-not-at-top
-  from a2ui.schema.manager import A2uiSchemaManager  # pylint: disable=g-import-not-at-top
+  from a2ui.schema.constants import VERSION_1_0  # pylint: disable=g-import-not-at-top
+  try:
+    from a2ui.schema.manager import DirectJsonFormat as A2uiSchemaManager  # pylint: disable=g-import-not-at-top
+  except ImportError:
+    from a2ui.schema.manager import A2uiSchemaManager  # pylint: disable=g-import-not-at-top
 
   HAVE_A2UI_SDK = True
 except ImportError:
   CoreA2uiValidator = None  # type: ignore[assignment]
   CatalogConfig = None  # type: ignore[assignment]
-  remove_strict_validation = None  # type: ignore[assignment]
-  VERSION_0_9 = "0.9"
+  VERSION_1_0 = "1.0"
   A2uiSchemaManager = None  # type: ignore[assignment]
   HAVE_A2UI_SDK = False
 
+A2UI_PROTOCOL_VERSION = a2ui_macros.A2UI_PROTOCOL_VERSION
 COMPOSITE_CATALOG_URL = a2ui_macros.COMPOSITE_CATALOG_URL
 MacroExpander = a2ui_macros.MacroExpander
 create_campaign_studio_expander = a2ui_macros.create_campaign_studio_expander
@@ -268,7 +270,7 @@ def get_available_model_catalog() -> dict[str, Any]:
 
 
 A2UI_STREAM_MIME_TYPE = "application/a2ui+json"
-ADK_A2UI_MIME_TYPE = "application/json+a2ui"
+ADK_A2UI_MIME_TYPE = A2UI_STREAM_MIME_TYPE
 A2UI_METADATA_PATH = os.environ.get(
     "A2UI_METADATA_PATH",
     os.path.join(tempfile.gettempdir(), "a2ui_metadata.json"),
@@ -300,14 +302,14 @@ REFERENCE_DEPLOYMENTS: dict[str, dict[str, str]] = {
 _TREND_EXPLANATION_MACRO_TEMPLATE_JSON = """```json
 [
   {
-    "version": "v0.9",
+    "version": "1.0",
     "createSurface": {
       "surfaceId": "trend-explanation-surface",
-      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v0_9/gemini_enterprise_composite_catalog.json"
+      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v1_0/gemini_enterprise_composite_catalog.json"
     }
   },
   {
-    "version": "v0.9",
+    "version": "1.0",
     "updateComponents": {
       "surfaceId": "trend-explanation-surface",
       "components": [
@@ -325,7 +327,7 @@ _TREND_EXPLANATION_MACRO_TEMPLATE_JSON = """```json
     }
   },
   {
-    "version": "v0.9",
+    "version": "1.0",
     "updateDataModel": {
       "surfaceId": "trend-explanation-surface",
       "value": {
@@ -393,14 +395,14 @@ _TREND_EXPLANATION_MACRO_TEMPLATE_JSON = """```json
 _CAMPAIGN_STUDIO_MACRO_TEMPLATE_JSON = """```json
 [
   {
-    "version": "v0.9",
+    "version": "1.0",
     "createSurface": {
       "surfaceId": "campaign-studio-surface",
-      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v0_9/gemini_enterprise_composite_catalog.json"
+      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v1_0/gemini_enterprise_composite_catalog.json"
     }
   },
   {
-    "version": "v0.9",
+    "version": "1.0",
     "updateComponents": {
       "surfaceId": "campaign-studio-surface",
       "components": [
@@ -425,7 +427,7 @@ _CAMPAIGN_STUDIO_MACRO_TEMPLATE_JSON = """```json
     }
   },
   {
-    "version": "v0.9",
+    "version": "1.0",
     "updateDataModel": {
       "surfaceId": "campaign-studio-surface",
       "value": {
@@ -479,19 +481,19 @@ _CAMPAIGN_STUDIO_MACRO_TEMPLATE_JSON = """```json
 
 
 # ---------------------------------------------------------------------------
-# A2UI v0.9 Composite Catalog Template (Raw Primitive Reference)
+# A2UI v1.0 Composite Catalog Template (Raw Primitive Reference)
 # ---------------------------------------------------------------------------
 _TEMPLATE_1_JSON = """```json
 [
   {
-    "version": "v0.9",
+    "version": "1.0",
     "createSurface": {
       "surfaceId": "sample-surface",
-      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v0_9/gemini_enterprise_composite_catalog.json"
+      "catalogId": "https://www.gstatic.com/vertexaisearch/a2ui/v1_0/gemini_enterprise_composite_catalog.json"
     }
   },
   {
-    "version": "v0.9",
+    "version": "1.0",
     "updateComponents": {
       "surfaceId": "sample-surface",
       "components": [
@@ -524,7 +526,7 @@ _TEMPLATE_1_JSON = """```json
             "header_actions_row"
           ],
           "style": {
-            "borderBottom": "1px solid #e5e7eb",
+            "border": "1px solid #e5e7eb",
             "padding": "14px 24px"
           }
         },
@@ -547,7 +549,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "header_title",
           "component": "MaterialText",
           "text": {
-            "path": "/header_title_text"
+            "@path": "/header_title_text"
           },
           "usageHint": "h3"
         },
@@ -586,7 +588,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "tabs_container",
           "component": "MaterialTabs",
           "activeTab": {
-            "path": "/active_tab_index"
+            "@path": "/active_tab_index"
           },
           "tabs": [
             {
@@ -647,7 +649,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "video_card_image",
           "component": "MaterialImage",
           "url": {
-            "path": "image_url"
+            "@path": "image_url"
           },
           "fit": "cover"
         },
@@ -673,7 +675,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "video_card_title",
           "component": "MaterialText",
           "text": {
-            "path": "title"
+            "@path": "title"
           },
           "usageHint": "subtitle2"
         },
@@ -681,7 +683,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "video_card_author",
           "component": "MaterialText",
           "text": {
-            "path": "author"
+            "@path": "author"
           },
           "usageHint": "caption"
         },
@@ -695,7 +697,7 @@ _TEMPLATE_1_JSON = """```json
               "name": "playVideo",
               "context": {
                 "url": {
-                  "path": "video_url"
+                  "@path": "video_url"
                 }
               }
             }
@@ -727,7 +729,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "intelligence_summary_text",
           "component": "MaterialText",
           "text": {
-            "path": "/about/summary_text"
+            "@path": "/about/summary_text"
           },
           "usageHint": "body1"
         },
@@ -765,7 +767,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "source_chip_template",
           "component": "MaterialButton",
           "label": {
-            "path": "title"
+            "@path": "title"
           },
           "variant": "outlined",
           "action": {
@@ -773,7 +775,7 @@ _TEMPLATE_1_JSON = """```json
               "name": "openUrl",
               "context": {
                 "url": {
-                  "path": "url"
+                  "@path": "url"
                 }
               }
             }
@@ -812,7 +814,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "vega_chart_component",
           "component": "VegaChart",
           "spec": {
-            "path": "/engagement/vega_spec"
+            "@path": "/engagement/vega_spec"
           }
         },
         {
@@ -850,7 +852,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "post_card_title",
           "component": "MaterialText",
           "text": {
-            "path": "author"
+            "@path": "author"
           },
           "usageHint": "subtitle1"
         },
@@ -858,7 +860,7 @@ _TEMPLATE_1_JSON = """```json
           "id": "post_card_body",
           "component": "MaterialText",
           "text": {
-            "path": "text"
+            "@path": "text"
           },
           "usageHint": "body2"
         }
@@ -866,7 +868,7 @@ _TEMPLATE_1_JSON = """```json
     }
   },
   {
-    "version": "v0.9",
+    "version": "1.0",
     "updateDataModel": {
       "surfaceId": "sample-surface",
       "value": {
@@ -940,7 +942,7 @@ _TEMPLATE_1_JSON = """```json
 
 
 # ---------------------------------------------------------------------------
-# A2UI v0.9 Schema Validation & Campaign Studio Macro Expander
+# A2UI v1.0 Schema Validation & Campaign Studio Macro Expander
 # ---------------------------------------------------------------------------
 TREND_EXPLANATION_MACRO_TEMPLATE_JSON = _TREND_EXPLANATION_MACRO_TEMPLATE_JSON
 CAMPAIGN_STUDIO_MACRO_TEMPLATE_JSON = _CAMPAIGN_STUDIO_MACRO_TEMPLATE_JSON
@@ -951,7 +953,7 @@ _campaign_studio_expander: MacroExpander | None = None
 
 
 def _find_composite_catalog_path() -> str | None:
-  """Locates the Gemini Enterprise A2UI v0.9 composite catalog JSON file."""
+  """Locates the Gemini Enterprise A2UI v1.0 composite catalog JSON file."""
   candidate = os.path.join(
       os.path.dirname(__file__),
       "gemini_enterprise_composite_catalog.json",
@@ -995,32 +997,45 @@ def get_campaign_studio_inference_catalog(
 
 
 def _get_a2ui_validator() -> Any | None:
-  """Lazily initializes and returns the A2UI schema validator."""
+  """Lazily initializes and returns the A2UI v1.0 schema validator."""
   global _a2ui_validator
   if _a2ui_validator is not None:
     return _a2ui_validator
 
   if not HAVE_A2UI_SDK:
-    logger.warning(
-        "A2UI SDK is not installed or importable; payload validation skipped."
+    logger.info(
+        "A2UI v1.0 SDK is not installed; using built-in v1.0 schema validator."
     )
     return None
 
   catalog_path = _find_composite_catalog_path()
   if catalog_path:
     try:
-      schema_manager = A2uiSchemaManager(
-          version=VERSION_0_9,
-          catalogs=[
-              CatalogConfig.from_path(
-                  name="composite",
-                  catalog_path=catalog_path,
-              )
-          ],
-          schema_modifiers=[remove_strict_validation],
-      )
+      try:
+        schema_manager = A2uiSchemaManager(
+            version=VERSION_1_0,
+            catalogs=[
+                CatalogConfig.from_path(
+                    name="composite",
+                    catalog_path=catalog_path,
+                )
+            ],
+            experiments={"version_1_0"},
+        )
+      except TypeError:
+        schema_manager = A2uiSchemaManager(
+            version=VERSION_1_0,
+            catalogs=[
+                CatalogConfig.from_path(
+                    name="composite",
+                    catalog_path=catalog_path,
+                )
+            ],
+        )
       _a2ui_validator = schema_manager.get_selected_catalog().validator
-      logger.info("Loaded A2UI schema validator with catalog: %s", catalog_path)
+      logger.info(
+          "Loaded A2UI v1.0 schema validator with catalog: %s", catalog_path
+      )
       return _a2ui_validator
     except Exception as err:  # pylint: disable=broad-exception-caught
       logger.warning(
@@ -1029,20 +1044,18 @@ def _get_a2ui_validator() -> Any | None:
           err,
       )
 
-  try:
-    _a2ui_validator = CoreA2uiValidator()
-    logger.info("Loaded CoreA2uiValidator protocol envelope validator.")
-    return _a2ui_validator
-  except Exception as err:  # pylint: disable=broad-exception-caught
-    logger.warning("Failed to initialize CoreA2uiValidator: %s", err)
-    return None
+  return None
 
 
-_VALID_A2UI_V09_ENVELOPE_KEYS = frozenset({
+_VALID_A2UI_V10_ENVELOPE_KEYS = frozenset({
     "createSurface",
     "updateComponents",
     "updateDataModel",
     "deleteSurface",
+    "callRendererFunction",
+    "agentFunctionResponse",
+    "callAgentFunction",
+    "rendererFunctionResponse",
     "action",
     "error",
 })
@@ -1069,8 +1082,31 @@ def _get_catalog_component_names() -> set[str]:
   return names
 
 
+def _validate_component_list(
+    components: list[Any],
+    known_components: set[str],
+) -> None:
+  """Validates a flat list of A2UI v1.0 component definitions."""
+  for comp in components:
+    if (
+        not isinstance(comp, dict)
+        or not comp.get("id")
+        or not comp.get("component")
+    ):
+      raise ValueError(f"Invalid A2UI component definition: {comp!r}")
+    if comp["component"] == "Surface":
+      raise ValueError(
+          "Component type 'Surface' is reserved in A2UI v1.0 and cannot be"
+          " emitted as a component."
+      )
+    if known_components and comp["component"] not in known_components:
+      raise ValueError(
+          f"Unknown component {comp['component']!r} not in composite catalog."
+      )
+
+
 def validate_a2ui_payload(a2ui_data: Any) -> None:
-  """Validates an A2UI payload against the A2UI v0.9 envelope & catalog schema.
+  """Validates an A2UI payload against the A2UI v1.0 envelope & catalog schema.
 
   Args:
     a2ui_data: Parsed JSON data (list or dict) or JSON string.
@@ -1094,22 +1130,32 @@ def validate_a2ui_payload(a2ui_data: Any) -> None:
   for msg in messages:
     if not isinstance(msg, dict):
       raise ValueError(f"Each A2UI message must be a dict, got {type(msg)}")
-    if msg.get("version") != "v0.9":
+    if msg.get("version") != A2UI_PROTOCOL_VERSION:
       raise ValueError(
-          f"Expected A2UI version 'v0.9', got {msg.get('version')!r}"
+          f"Expected A2UI version {A2UI_PROTOCOL_VERSION!r}, got"
+          f" {msg.get('version')!r}"
       )
     envelope_keys = set(msg.keys()) - {"version"}
     if len(envelope_keys) != 1 or not envelope_keys.issubset(
-        _VALID_A2UI_V09_ENVELOPE_KEYS
+        _VALID_A2UI_V10_ENVELOPE_KEYS
     ):
       raise ValueError(
-          "Unsupported A2UI v0.9 message envelope keys:"
+          "Unsupported A2UI v1.0 message envelope keys:"
           f" {sorted(envelope_keys)}"
       )
     if "createSurface" in msg:
       cs = msg["createSurface"]
       if not isinstance(cs, dict) or not cs.get("surfaceId"):
         raise ValueError("createSurface requires a non-empty surfaceId.")
+      if "theme" in cs:
+        raise ValueError(
+            "createSurface 'theme' was removed in A2UI v1.0; use 'metadata'"
+            " or component styles instead."
+        )
+      if "components" in cs:
+        if not isinstance(cs["components"], list):
+          raise ValueError("createSurface.components must be a list.")
+        _validate_component_list(cs["components"], known_components)
     elif "updateComponents" in msg:
       uc = msg["updateComponents"]
       if (
@@ -1120,22 +1166,16 @@ def validate_a2ui_payload(a2ui_data: Any) -> None:
         raise ValueError(
             "updateComponents requires surfaceId and a components list."
         )
-      for comp in uc["components"]:
-        if (
-            not isinstance(comp, dict)
-            or not comp.get("id")
-            or not comp.get("component")
-        ):
-          raise ValueError(f"Invalid A2UI component definition: {comp!r}")
-        if known_components and comp["component"] not in known_components:
-          raise ValueError(
-              f"Unknown component {comp['component']!r} not in composite"
-              " catalog."
-          )
+      _validate_component_list(uc["components"], known_components)
     elif "updateDataModel" in msg:
       udm = msg["updateDataModel"]
       if not isinstance(udm, dict) or not udm.get("surfaceId"):
         raise ValueError("updateDataModel requires a non-empty surfaceId.")
+      if "value" not in udm:
+        raise ValueError(
+            "updateDataModel requires a 'value' key in A2UI v1.0 (use null"
+            " to delete)."
+        )
 
   if HAVE_A2UI_SDK:
     validator = _get_a2ui_validator()
@@ -1153,12 +1193,13 @@ def _payload_contains_macros(payload: Any, expander: MacroExpander) -> bool:
   for msg in messages:
     if not isinstance(msg, dict):
       continue
-    update_block = msg.get("updateComponents")
-    if isinstance(update_block, dict):
-      for comp in update_block.get("components", []):
-        if isinstance(comp, dict) and comp.get("component") in macro_set:
-          return True
-    elif msg.get("component") in macro_set:
+    for block_key in ("createSurface", "updateComponents"):
+      block = msg.get(block_key)
+      if isinstance(block, dict):
+        for comp in block.get("components", []):
+          if isinstance(comp, dict) and comp.get("component") in macro_set:
+            return True
+    if msg.get("component") in macro_set:
       return True
   return False
 
@@ -1171,21 +1212,21 @@ def sync_a2ui_metadata_file(
     surfaces: Mapping[str, Any] | None = None,
     metadata_path: str = A2UI_METADATA_PATH,
 ) -> dict[str, Any]:
-  """Writes client A2UI v0.9 capability and surface state metadata to disk."""
+  """Writes client A2UI v1.0 capability and surface state metadata to disk."""
   metadata_payload: dict[str, Any] = {
       "clientCapabilities": {
-          "v0.9": {
+          A2UI_PROTOCOL_VERSION: {
               "supportedCatalogIds": list(catalog_ids),
           }
       },
       "clientDataModel": {
-          "version": "v0.9",
+          "version": A2UI_PROTOCOL_VERSION,
           "surfaces": dict(surfaces) if surfaces else {},
       },
       "a2ui": {
           "supportedCatalogIds": list(catalog_ids),
           "clientDataModel": {
-              "version": "v0.9",
+              "version": A2UI_PROTOCOL_VERSION,
               "surfaces": dict(surfaces) if surfaces else {},
           },
       },
@@ -1237,13 +1278,19 @@ def build_a2ui_action_step(
     context: Mapping[str, Any] | None = None,
     source_component_id: str = "root",
 ) -> dict[str, Any]:
-  """Constructs an A2UI v0.9 client-to-server `action` message and step dict."""
+  """Constructs an A2UI v1.0 client-to-server `action` message and step dict."""
+  timestamp = (
+      datetime.datetime.now(datetime.timezone.utc)
+      .isoformat()
+      .replace("+00:00", "Z")
+  )
   action_envelope: dict[str, Any] = {
-      "version": "v0.9",
+      "version": A2UI_PROTOCOL_VERSION,
       "action": {
           "name": action_name,
           "surfaceId": surface_id,
           "sourceComponentId": source_component_id,
+          "timestamp": timestamp,
           "context": dict(context) if context else {},
       },
   }
@@ -1260,7 +1307,7 @@ def emit_a2ui(
     a2ui_json: Any | None = None,
     a2ui_json_file: str | None = None,
 ) -> dict[str, Any]:
-  """Expands registered A2UI macros and validates the A2UI v0.9 JSON payload."""
+  """Expands registered A2UI macros and validates the A2UI v1.0 JSON payload."""
   file_path = (a2ui_json_file or "").strip()
   has_inline = a2ui_json is not None and (
       not isinstance(a2ui_json, str) or bool(a2ui_json.strip())
@@ -1297,8 +1344,13 @@ def emit_a2ui(
   )
   comp_count = 0
   for msg in messages:
-    if isinstance(msg, dict) and "updateComponents" in msg:
-      comp_count += len(msg["updateComponents"].get("components", []))
+    if isinstance(msg, dict):
+      for block_key in ("createSurface", "updateComponents"):
+        block = msg.get(block_key)
+        if isinstance(block, dict) and isinstance(
+            block.get("components"), list
+        ):
+          comp_count += len(block["components"])
 
   wire_bytes = json.dumps(transport_data, ensure_ascii=False).encode("utf-8")
   return {
@@ -2144,7 +2196,7 @@ async def generate_creative_with_gemini(
     prompt: Free-text user request or trend query.
     current_profile: Optional active campaign profile for continuity.
     subagent_route: Routed ADK sub-agent label.
-    active_macro: Target A2UI v0.9 macro name.
+    active_macro: Target A2UI v1.0 macro name.
     timeout_sec: Per-model timeout in seconds.
     gemini_model: Optional user-selected Gemini model ID tried first.
 
@@ -3335,7 +3387,7 @@ async def separate_a2ui_data_from_text(
       new_parts.append(part)
       continue
 
-    pattern = r"```(?:json)?\s*(\[\s*\{\s*\"version\":\s*\"v0\.9\".*?\])\s*```"
+    pattern = r"```(?:json)?\s*(\[\s*\{\s*\"version\":\s*\"1\.0\".*?\])\s*```"
     matches = list(re.finditer(pattern, text, re.DOTALL))
 
     if matches:
@@ -3502,7 +3554,7 @@ def create_asset_uploader_agent(
 def create_marketing_orchestrator(
     model: str | None = None,
 ) -> llm_agent.LlmAgent:
-  """Hierarchical Marketing Orchestrator integrating A2UI v0.9 Macros."""
+  """Hierarchical Marketing Orchestrator integrating A2UI v1.0 Macros."""
   resolved_model = _active_agent_model(model)
   trend_explorer = create_trend_explorer_agent(resolved_model)
   persona_researcher = create_persona_researcher_agent(resolved_model)
@@ -3606,7 +3658,7 @@ def build_agent_card() -> Any:
           id="trend_discovery_a2ui",
           name="Trend Discovery & Deep-Dive Analysis",
           description=(
-              "Analyzes breakout cultural trends and emits A2UI v0.9"
+              "Analyzes breakout cultural trends and emits A2UI v1.0"
               " TrendExplanationCanvas dashboards with grounded sources,"
               " 30-day engagement charts, and ranked social video posts."
           ),
@@ -3636,11 +3688,11 @@ def build_agent_card() -> Any:
       agent_name="Marketing Multi-Agent Assistant",
       description=(
           "Hierarchical Campaign Studio & Creative Asset Studio assistant with"
-          " A2UI v0.9 Macro dashboards."
+          " A2UI v1.0 Macro dashboards."
       ),
       skills=skills,
       default_input_modes=["text/plain"],
-      default_output_modes=["text/plain", "application/json+a2ui"],
+      default_output_modes=["text/plain", A2UI_STREAM_MIME_TYPE],
       streaming=True,
   )
 
@@ -3722,9 +3774,9 @@ def deploy(project: str, location: str, staging_bucket: str) -> None:
       a2a_agent,
       requirements=list(DEPLOYMENT_REQUIREMENTS),
       extra_packages=extra_packages,
-      display_name="Marketing Multi-Agent Assistant (A2UI v0.9 Macros)",
+      display_name="Marketing Multi-Agent Assistant (A2UI v1.0 Macros)",
       description=(
-          "Marketing multi-agent hierarchy with A2UI v0.9 Macro canvas side"
+          "Marketing multi-agent hierarchy with A2UI v1.0 Macro canvas side"
           " panel."
       ),
   )
