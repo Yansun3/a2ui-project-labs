@@ -554,7 +554,11 @@ def create_handler_class(
     *,
     tracker: Optional[SurfaceSessionTracker] = None,
 ) -> type[http.server.BaseHTTPRequestHandler]:
-    """Creates a same-origin HTTP handler backed by the ADK orchestrator & strict validator."""
+    """Creates a same-origin HTTP handler for the local macro & wire inspector.
+
+    Exposes ADK orchestrator metadata on `/api/status` and lowers/validates
+    macro components directly via `MacroExpander` and `validate_a2ui_payload`.
+    """
     session_tracker = tracker or SurfaceSessionTracker()
     orchestrator = deploy_agent.create_marketing_orchestrator()
     sub_agent_names = [sub.name for sub in orchestrator.sub_agents]
@@ -669,13 +673,15 @@ def create_handler_class(
 
             if use_live_gemini:
                 try:
+                    raw_model = req.get("model")
+                    requested_model = (
+                        str(raw_model).strip() if raw_model is not None else ""
+                    ) or deploy_agent.DEFAULT_GEMINI_MODEL
                     live_out, model_used = asyncio.run(
                         deploy_agent.generate_macro_with_gemini(
                             prompt,
                             target_macro,
-                            model=str(
-                                req.get("model", deploy_agent.DEFAULT_GEMINI_MODEL)
-                            ),
+                            model=requested_model,
                         )
                     )
                     macro_component = live_out["component"]

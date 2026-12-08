@@ -54,6 +54,7 @@ A2UI_PROTOCOL_VERSION = a2ui_macros.A2UI_PROTOCOL_VERSION
 A2UI_MIME_TYPE = "application/a2ui+json"
 A2UI_V1_EXTENSION_URI = "https://a2ui.org/a2a-extension/a2ui/v1.0"
 COMPOSITE_CATALOG_ID = a2ui_macros.COMPOSITE_CATALOG_ID
+TURN_METADATA_STATE_KEY = "a2ui_turn_metadata"
 
 # Strictly outbound agent-to-renderer A2UI v1.0 message envelopes.
 # Renderer-to-agent envelopes (action, error, callAgentFunction,
@@ -170,20 +171,27 @@ def negotiate_a2ui_capabilities(
             reason="a2uiRendererCapabilities absent for this turn.",
         )
 
-    v1_caps = raw_caps.get(A2UI_PROTOCOL_VERSION)
-    if isinstance(v1_caps, Mapping):
-        catalog_list = v1_caps.get("supportedCatalogIds", [])
-    else:
-        catalog_list = raw_caps.get("supportedCatalogIds", [])
-
-    if not isinstance(catalog_list, list):
-        catalog_list = []
-    supported = tuple(cid for cid in catalog_list if isinstance(cid, str) and cid)
-
     raw_data_model = message_metadata.get("a2uiRendererDataModel")
     data_model: Mapping[str, Any] = (
         raw_data_model if isinstance(raw_data_model, Mapping) else {}
     )
+
+    v1_caps = raw_caps.get(A2UI_PROTOCOL_VERSION)
+    if not isinstance(v1_caps, Mapping):
+        return TurnA2uiCapabilities(
+            can_emit_a2ui=False,
+            supported_catalog_ids=(),
+            renderer_data_model=data_model,
+            reason=(
+                f"a2uiRendererCapabilities has no '{A2UI_PROTOCOL_VERSION}' entry for"
+                " this turn."
+            ),
+        )
+
+    catalog_list = v1_caps.get("supportedCatalogIds", [])
+    if not isinstance(catalog_list, list):
+        catalog_list = []
+    supported = tuple(cid for cid in catalog_list if isinstance(cid, str) and cid)
 
     if required_catalog_id and required_catalog_id not in supported:
         return TurnA2uiCapabilities(
@@ -277,6 +285,7 @@ def validate_a2ui_payload(
     renderer_state = RendererState([base_catalog])
 
     known_surfaces = set(active_surface_ids or set())
+    seedable_surfaces = set(known_surfaces)
     validated_messages: list[dict[str, Any]] = []
 
     for idx, raw_msg in enumerate(messages):
@@ -325,13 +334,14 @@ def validate_a2ui_payload(
         elif envelope_key == "deleteSurface":
             surface_id = msg["deleteSurface"]["surfaceId"]
             known_surfaces.discard(surface_id)
+            seedable_surfaces.discard(surface_id)
 
         elif envelope_key == "updateComponents":
             comps = msg["updateComponents"]["components"]
             _validate_component_list(comps, component_validator, idx)
 
         if check_topology:
-            _apply_to_renderer_state(renderer_state, msg, active_surface_ids)
+            _apply_to_renderer_state(renderer_state, msg, seedable_surfaces)
 
         validated_messages.append(msg)
 
@@ -364,24 +374,44 @@ def _validate_component_list(
 def _apply_to_renderer_state(
     renderer_state: RendererState,
     msg: Mapping[str, Any],
-    preexisting_surfaces: Optional[set[str]],
+    seedable_surfaces: Optional[set[str]],
 ) -> None:
     """Applies a message to `RendererState`, seeding pre-existing surfaces on follow-ups."""
-    if "updateComponents" in msg:
-        sid = msg["updateComponents"]["surfaceId"]
-        if (
-            preexisting_surfaces
-            and sid in preexisting_surfaces
-            and sid not in renderer_state.surface_ids
-        ):
-            renderer_state.apply({
-                "version": A2UI_PROTOCOL_VERSION,
-                "createSurface": {
-                    "surfaceId": sid,
-                    "catalogId": COMPOSITE_CATALOG_ID,
-                },
-            })
+    for key in ("updateComponents", "updateDataModel", "callRendererFunction"):
+        body = msg.get(key)
+        if isinstance(body, Mapping):
+            sid = body.get("surfaceId")
+            if (
+                isinstance(sid, str)
+                and seedable_surfaces
+                and sid in seedable_surfaces
+                and sid not in renderer_state.surface_ids
+            ):
+                renderer_state.apply({
+                    "version": A2UI_PROTOCOL_VERSION,
+                    "createSurface": {
+                        "surfaceId": sid,
+                        "catalogId": COMPOSITE_CATALOG_ID,
+                    },
+                })
+                seedable_surfaces.discard(sid)
+            break
     renderer_state.apply(dict(msg))
+
+
+def _count_components(messages: Sequence[Any]) -> int:
+    """Safely counts components across `createSurface` and `updateComponents`."""
+    total = 0
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        for key in ("createSurface", "updateComponents"):
+            body = msg.get(key)
+            if isinstance(body, Mapping):
+                comps = body.get("components")
+                if isinstance(comps, list):
+                    total += len(comps)
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -395,16 +425,37 @@ def emit_a2ui(
 ) -> dict[str, Any]:
     """Expands A2UI v1.0 macro messages and strictly validates the lowered payload.
 
+    When called inside an ADK turn (`tool_context` provided), enforces per-turn
+    v1.0 capability negotiation using `tool_context.state["a2ui_turn_metadata"]`
+    (failing closed when `a2uiRendererCapabilities["1.0"]` or the composite
+    catalog is absent) and appends validated message lists to
+    `tool_context.state["a2ui_emitted_payloads"]` for the hosting A2A adapter to
+    emit as `DataPart`s (`metadata={"mimeType": "application/a2ui+json"}`).
+
     Args:
         messages_json: JSON array of A2UI v1.0 outbound messages containing macros
             or composite catalog primitives.
-        tool_context: Optional ADK tool context for storing validated payloads per
-            invocation without polluting chat history with unsupported MIME blobs.
+        tool_context: Optional ADK tool context for capability gating and storing
+            validated payloads per invocation without polluting chat history with
+            unsupported MIME blobs.
 
     Returns:
         Dictionary containing status, lowered `messages`, `expanded_component_count`,
         and `compression_ratio` (or structured `error` on validation failure).
     """
+    active_surfaces: set[str] = set()
+    if tool_context is not None:
+        turn_metadata = tool_context.state.get(TURN_METADATA_STATE_KEY)
+        caps = negotiate_a2ui_capabilities(turn_metadata)
+        if not caps.can_emit_a2ui:
+            return {
+                "status": "error",
+                "error": f"A2UI emission suppressed for this turn: {caps.reason}",
+            }
+        raw_surfaces = tool_context.state.get("a2ui_active_surfaces", [])
+        if isinstance(raw_surfaces, list):
+            active_surfaces = set(raw_surfaces)
+
     try:
         parsed = json.loads(messages_json)
     except ValueError as err:
@@ -415,17 +466,7 @@ def emit_a2ui(
     if not isinstance(parsed, list):
         return {"status": "error", "error": "Expected a JSON array of A2UI messages."}
 
-    active_surfaces: set[str] = set()
-    if tool_context is not None:
-        raw_surfaces = tool_context.state.get("a2ui_active_surfaces", [])
-        if isinstance(raw_surfaces, list):
-            active_surfaces = set(raw_surfaces)
-
-    input_count = sum(
-        len(m.get("updateComponents", {}).get("components", []))
-        for m in parsed
-        if isinstance(m, Mapping)
-    )
+    input_count = _count_components(parsed)
 
     try:
         lowered = a2ui_macros.expand_macro_messages(parsed)
@@ -433,9 +474,7 @@ def emit_a2ui(
     except (A2uiValidationError, ValueError, TypeError) as err:
         return {"status": "error", "error": str(err)}
 
-    expanded_count = sum(
-        len(m.get("updateComponents", {}).get("components", [])) for m in validated
-    )
+    expanded_count = _count_components(validated)
     for msg in validated:
         if "createSurface" in msg:
             active_surfaces.add(msg["createSurface"]["surfaceId"])
@@ -679,9 +718,8 @@ def build_agent_card(
 ) -> dict[str, Any]:
     """Builds the A2A AgentCard dictionary advertising A2UI v1.0 `supportedCatalogIds`.
 
-    If `a2a.types.AgentCard` is available and compatible, validates against it;
-    otherwise returns the spec-compliant dictionary cleanly without crashing on
-    incompatible optional Vertex AI / `a2a-sdk` versions.
+    Returns a spec-compliant dictionary directly without importing optional
+    Vertex AI / `a2a-sdk` template classes so `--dry_run` works offline.
     """
     cfg = load_agent_card_config()
     extensions = cfg.get("capabilities", {}).get("extensions", [])

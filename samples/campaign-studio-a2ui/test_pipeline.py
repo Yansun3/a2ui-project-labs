@@ -297,6 +297,40 @@ def test_rejects_duplicate_create_surface_without_delete() -> None:
         deploy_agent.validate_a2ui_payload(msg, active_surface_ids={"already-open"})
 
 
+def test_followup_update_data_model_seeds_active_surface_and_rejects_after_delete() -> (
+    None
+):
+    followup = [{
+        "version": "1.0",
+        "updateDataModel": {
+            "surfaceId": "already-open",
+            "path": "/activeTab",
+            "value": 1,
+        },
+    }]
+    validated = deploy_agent.validate_a2ui_payload(
+        followup, active_surface_ids={"already-open"}
+    )
+    assert len(validated) == 1
+
+    # Updating a surface deleted earlier in the same payload must be rejected.
+    after_delete = [
+        {"version": "1.0", "deleteSurface": {"surfaceId": "already-open"}},
+        {
+            "version": "1.0",
+            "updateDataModel": {
+                "surfaceId": "already-open",
+                "path": "/activeTab",
+                "value": 2,
+            },
+        },
+    ]
+    with pytest.raises(A2uiValidationError):
+        deploy_agent.validate_a2ui_payload(
+            after_delete, active_surface_ids={"already-open"}
+        )
+
+
 def test_emit_a2ui_tool_returns_structured_error_on_malformed_macro() -> None:
     result = deploy_agent.emit_a2ui(
         json.dumps([
@@ -325,6 +359,29 @@ def test_emit_a2ui_tool_returns_structured_error_on_malformed_macro() -> None:
     assert "error" in result
 
 
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        [123],
+        [{"version": "1.0", "updateComponents": None}],
+        [{
+            "version": "1.0",
+            "updateComponents": {"surfaceId": "s1", "components": None},
+        }],
+        [{
+            "version": "1.0",
+            "updateComponents": {"surfaceId": "s1", "components": ["not-a-dict"]},
+        }],
+    ],
+)
+def test_emit_a2ui_handles_malformed_shapes_without_crashing(
+    bad_payload: list[object],
+) -> None:
+    result = deploy_agent.emit_a2ui(json.dumps(bad_payload))
+    assert result["status"] == "error"
+    assert "error" in result
+
+
 # ---------------------------------------------------------------------------
 # Per-turn capability negotiation, ADK orchestrator, URLs & cost safeguards
 # ---------------------------------------------------------------------------
@@ -333,6 +390,21 @@ def test_emit_a2ui_tool_returns_structured_error_on_malformed_macro() -> None:
 def test_negotiate_a2ui_capabilities_per_turn() -> None:
     absent = deploy_agent.negotiate_a2ui_capabilities({})
     assert not absent.can_emit_a2ui
+
+    # Flat/unversioned and other-version entries must be rejected per v1.0 spec.
+    unversioned = deploy_agent.negotiate_a2ui_capabilities({
+        "a2uiRendererCapabilities": {
+            "supportedCatalogIds": [a2ui_macros.COMPOSITE_CATALOG_ID]
+        }
+    })
+    assert not unversioned.can_emit_a2ui
+
+    other_version = deploy_agent.negotiate_a2ui_capabilities({
+        "a2uiRendererCapabilities": {
+            "0.9": {"supportedCatalogIds": [a2ui_macros.COMPOSITE_CATALOG_ID]}
+        }
+    })
+    assert not other_version.can_emit_a2ui
 
     wrong_catalog = deploy_agent.negotiate_a2ui_capabilities({
         "a2uiRendererCapabilities": {
@@ -349,6 +421,65 @@ def test_negotiate_a2ui_capabilities_per_turn() -> None:
     })
     assert valid.can_emit_a2ui
     assert valid.renderer_data_model["surfaces"]["s1"]["tab"] == 0
+
+
+def test_emit_a2ui_enforces_per_turn_capabilities_with_tool_context() -> None:
+    valid_payload = json.dumps([
+        {
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "cap-s1",
+                "catalogId": a2ui_macros.COMPOSITE_CATALOG_ID,
+            },
+        },
+        {
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": "cap-s1",
+                "components": [{
+                    "id": "root",
+                    "component": "TrendInsightCard",
+                    "trend_name": "Matcha Tonic",
+                }],
+            },
+        },
+    ])
+
+    # Missing or unversioned turn metadata fails closed.
+    empty_ctx = types.SimpleNamespace(state={})
+    denied_missing = deploy_agent.emit_a2ui(valid_payload, tool_context=empty_ctx)
+    assert denied_missing["status"] == "error"
+    assert "suppressed" in denied_missing["error"]
+    assert "a2ui_emitted_payloads" not in empty_ctx.state
+
+    unversioned_ctx = types.SimpleNamespace(
+        state={
+            deploy_agent.TURN_METADATA_STATE_KEY: {
+                "a2uiRendererCapabilities": {
+                    "supportedCatalogIds": [a2ui_macros.COMPOSITE_CATALOG_ID]
+                }
+            }
+        }
+    )
+    denied_unversioned = deploy_agent.emit_a2ui(
+        valid_payload, tool_context=unversioned_ctx
+    )
+    assert denied_unversioned["status"] == "error"
+
+    # Valid v1.0 turn metadata emits and records state.
+    valid_ctx = types.SimpleNamespace(
+        state={
+            deploy_agent.TURN_METADATA_STATE_KEY: {
+                "a2uiRendererCapabilities": {
+                    "1.0": {"supportedCatalogIds": [a2ui_macros.COMPOSITE_CATALOG_ID]}
+                }
+            }
+        }
+    )
+    allowed = deploy_agent.emit_a2ui(valid_payload, tool_context=valid_ctx)
+    assert allowed["status"] == "ok"
+    assert valid_ctx.state["a2ui_active_surfaces"] == ["cap-s1"]
+    assert len(valid_ctx.state["a2ui_emitted_payloads"]) == 1
 
 
 def test_orchestrator_uses_sub_agents_with_registered_emit_a2ui_and_schemas() -> None:
@@ -537,6 +668,25 @@ def test_inspector_http_endpoints_and_security_controls() -> None:
         assert all("createSurface" not in m for m in body2["expanded_messages"])
         assert body2["surface_id"] == surface_id
 
+        # Turn 2b with replace_surface=True emits deleteSurface + new surfaceId.
+        st2b, body2b = _post(
+            "/api/chat",
+            {
+                "session_id": "s-test",
+                "surface_id": surface_id,
+                "replace_surface": True,
+                "prompt": "Replace with fresh Matcha Espresso Tonic surface",
+                "use_live_gemini": False,
+            },
+        )
+        assert st2b == 200
+        assert "deleteSurface" in body2b["expanded_messages"][0]
+        assert body2b["expanded_messages"][0]["deleteSurface"]["surfaceId"] == (
+            surface_id
+        )
+        assert "createSurface" in body2b["expanded_messages"][1]
+        assert body2b["surface_id"] != surface_id
+
         # Asset studio route offline.
         st3, body3 = _post(
             "/api/asset_studio",
@@ -549,7 +699,7 @@ def test_inspector_http_endpoints_and_security_controls() -> None:
         assert st3 == 200
         assert body3["macro_name"] == "AssetStudioCanvas"
 
-        # Remote streamAssist blocked without explicit server flag.
+        # Remote streamAssist calls are unconditionally rejected.
         st4, _ = _post(
             "/api/chat",
             {

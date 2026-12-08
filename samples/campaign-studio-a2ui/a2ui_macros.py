@@ -1377,12 +1377,14 @@ def format_macro_catalog_prompt_snippet(
     )
 
 
-def _assert_unique_component_ids(
-    components: Sequence[Mapping[str, Any]], *, stage: str
-) -> None:
-    """Ensures every component has a non-empty unique string `id`."""
+def _assert_unique_component_ids(components: Sequence[Any], *, stage: str) -> None:
+    """Ensures every component is a JSON object with a non-empty unique string `id`."""
     seen: set[str] = set()
     for index, comp in enumerate(components):
+        if not isinstance(comp, Mapping):
+            raise A2uiValidationError(
+                f"{stage}: component at index {index} must be a JSON object."
+            )
         comp_id = comp.get("id")
         if not isinstance(comp_id, str) or not comp_id.strip():
             raise A2uiValidationError(
@@ -1402,7 +1404,9 @@ def expand_macro_messages(
     """Validates pre-conditions and lowers macro messages into v1.0 primitives."""
     active_expander = expander or create_macro_expander(on_error="raise")
     typed_messages: list[AgentToRendererMessage] = []
-    for raw_msg in messages:
+    for index, raw_msg in enumerate(messages):
+        if not isinstance(raw_msg, Mapping):
+            raise A2uiValidationError(f"Message {index} must be a JSON object.")
         if "updateComponents" in raw_msg and isinstance(
             raw_msg["updateComponents"], Mapping
         ):
@@ -1424,5 +1428,12 @@ def expand_macro_messages(
             _assert_unique_component_ids(
                 msg["updateComponents"].get("components", []),
                 stage="expanded updateComponents",
+            )
+        if "createSurface" in msg and isinstance(
+            msg["createSurface"].get("components"), list
+        ):
+            _assert_unique_component_ids(
+                msg["createSurface"]["components"],
+                stage="expanded createSurface",
             )
     return lowered
