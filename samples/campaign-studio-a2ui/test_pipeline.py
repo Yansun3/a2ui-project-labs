@@ -478,9 +478,7 @@ def test_gemini_fallback_only_on_404() -> None:
 
 
 def test_inspector_http_endpoints_and_security_controls() -> None:
-    handler_cls = interactive_demo.create_handler_class(
-        enable_remote_stream_assist=False
-    )
+    handler_cls = interactive_demo.create_handler_class()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)

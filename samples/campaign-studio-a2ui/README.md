@@ -59,9 +59,9 @@ pip install -r requirements.txt
 
 Optional extras in `pyproject.toml`:
 
-- `deploy`: Vertex AI Agent Engine & Google Auth (`pip install -e '.[deploy]'`). Note that `a2a-sdk`
+- `deploy`: Vertex AI Agent Engine & Google Auth (`uv sync --extra deploy`). Note that `a2a-sdk`
   is pinned to `>=0.3.11,<1.0` for compatibility with Vertex AI's A2A template (`TransportProtocol`).
-- `mcp`: Local mock trends MCP server (`pip install -e '.[mcp]'`).
+- `mcp`: Local mock trends MCP server (`uv sync --extra mcp`).
 
 ## Running the Sample
 
@@ -94,7 +94,8 @@ Open `http://127.0.0.1:8895`. Security defaults:
 - `use_live_gemini` defaults to `false` (enable via the opt-in checkbox when `GEMINI_API_KEY` is
   set; fallback is capped at 1 secondary model on HTTP `404` only, and Veo never retries after a
   timeout).
-- Remote Discovery Engine `streamAssist` requires `--enable-remote-stream-assist`.
+- Remote Discovery Engine `streamAssist` calls (and `gcloud` shell-outs) are removed from the local
+  HTTP server; use `verify_stream_assist.py` directly with explicit credentials.
 
 ### 4. Optional: Discovery Engine Registration & Verification
 

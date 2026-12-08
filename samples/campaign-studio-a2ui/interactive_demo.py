@@ -26,8 +26,8 @@ Security defaults:
 - Same-origin only (no `Access-Control-Allow-Origin: *`).
 - Caps POST request bodies at 1 MiB (`MAX_BODY_BYTES`).
 - Defaults `use_live_gemini` to `False` (no paid API calls unless opted in).
-- Disables remote Discovery Engine `streamAssist` unless started with
-  `--enable-remote-stream-assist`.
+- Rejects `use_remote_stream_assist` requests (no `gcloud` shell-out from the
+  HTTP server; use `verify_stream_assist.py` directly instead).
 """
 
 from __future__ import annotations
@@ -552,7 +552,6 @@ INSPECTOR_HTML = """<!DOCTYPE html>
 
 def create_handler_class(
     *,
-    enable_remote_stream_assist: bool = False,
     tracker: Optional[SurfaceSessionTracker] = None,
 ) -> type[http.server.BaseHTTPRequestHandler]:
     """Creates a same-origin HTTP handler backed by the ADK orchestrator & strict validator."""
@@ -594,7 +593,7 @@ def create_handler_class(
                         "gemini_api_key_configured": bool(
                             os.environ.get("GEMINI_API_KEY", "").strip()
                         ),
-                        "remote_stream_assist_enabled": enable_remote_stream_assist,
+                        "remote_stream_assist_enabled": False,
                         "renderer_mode": "inspector_preview_only",
                     },
                 )
@@ -633,13 +632,13 @@ def create_handler_class(
                 self._send_json(400, {"error": "Request body must be a JSON object."})
                 return
 
-            if req.get("use_remote_stream_assist") and not enable_remote_stream_assist:
+            if req.get("use_remote_stream_assist"):
                 self._send_json(
                     403,
                     {
                         "error": (
-                            "Remote streamAssist is disabled by default. Restart with "
-                            "--enable-remote-stream-assist to opt in."
+                            "Remote streamAssist calls are disabled in the local "
+                            "inspector server; run verify_stream_assist.py directly."
                         )
                     },
                 )
@@ -741,18 +740,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument(
         "--port", type=int, default=DEFAULT_PORT, help="TCP port to listen on."
     )
-    parser.add_argument(
-        "--enable-remote-stream-assist",
-        action="store_true",
-        help=(
-            "Explicitly allow callers to request remote Discovery Engine streamAssist."
-        ),
-    )
     args = parser.parse_args(argv)
 
-    handler_cls = create_handler_class(
-        enable_remote_stream_assist=args.enable_remote_stream_assist
-    )
+    handler_cls = create_handler_class()
     server = http.server.ThreadingHTTPServer((args.host, args.port), handler_cls)
     print(f"Serving A2UI v1.0 Macro & Wire Inspector on http://{args.host}:{args.port}")
     with server:

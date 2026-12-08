@@ -730,9 +730,7 @@ def build_deployment_spec(
     """Builds a dry-run deployment spec without requiring optional Vertex packages."""
     orchestrator = create_marketing_orchestrator(model=model)
     vertex_available = False
-    vertex_note = (
-        "Install optional extra `pip install -e '.[deploy]'` for Vertex deploy."
-    )
+    vertex_note = "Install optional extra `uv sync --extra deploy` for Vertex deploy."
     try:
         from vertexai.preview.reasoning_engines.templates import a2a as _  # noqa: F401
 
