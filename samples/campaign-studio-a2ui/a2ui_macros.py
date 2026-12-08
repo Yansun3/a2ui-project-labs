@@ -1115,13 +1115,13 @@ def AssetStudioCanvas(
     ad_format: DynamicString = "Demand Gen (single image)",
     brand_guideline: DynamicString = "Core Brand Guidelines",
     language: DynamicString = "English (US)",
-    compliance_summary: DynamicString = "1 Critical · 2 Suggestion · 9 Aligned",
+    compliance_summary: DynamicString = "1 Critical · 1 Suggestion · 1 Aligned",
     version_number: int = 1,
     active_tab: int = 0,
     variants: Optional[Sequence[VariantItem]] = None,
     compliance_checks: Optional[Sequence[ComplianceCheckItem]] = None,
 ) -> MaterialColumn:
-    """Scenario 2 Creative Asset Studio & 12-Point Brand/Legal Compliance surface.
+    """Scenario 2 Creative Asset Studio & Brand/Legal Compliance surface.
 
     Args:
         campaign_name: Campaign title or dynamic binding.

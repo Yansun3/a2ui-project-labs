@@ -95,7 +95,7 @@ Every macro invocation requires a unique `id` and is lowered server-side through
           "language": "English (US)",
           "headline": "Build Stories That Stand Out",
           "description": "Reach high-intent audiences with multi-ratio creative assets.",
-          "compliance_summary": "1 Critical · 2 Suggestion · 9 Aligned"
+          "compliance_summary": "1 Critical · 1 Suggestion · 1 Aligned"
         }
       ]
     }
