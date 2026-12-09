@@ -14,14 +14,17 @@
 
 """Campaign Studio & Creative Asset Studio macros built on `a2ui.transformers.macros`.
 
-All 10 macros lower server-side through the official A2UI v1.0 `MacroExpander` into
-primitives from the bundled Gemini Enterprise composite catalog
-(`gemini_enterprise_composite_catalog.json`).
+All 10 macros are pure, fixture-free templates built on the official A2UI v1.0
+`MacroExpander` and typed `ComponentBuilderNode` subclasses for the bundled
+Gemini Enterprise composite catalog (`gemini_enterprise_composite_catalog.json`).
+Interactive controls (`MaterialSlider`, `MaterialChips`, `MaterialTabs`) use
+two-way `{"@path": ...}` data bindings so renderer edits sync with the data model
+and flow directly into action contexts.
 
 Note on catalog URI: `COMPOSITE_CATALOG_ID` follows the Gemini Enterprise v1.0
-catalog identifier convention. Because the hosted `v1_0` URL on `gstatic.com` is not
-yet publicly published, this sample loads the full JSON Schema from the bundled local
-`gemini_enterprise_composite_catalog.json` file.
+catalog identifier convention. Because the hosted `v1_0` URL on `gstatic.com` is
+not yet publicly published, this sample loads the full JSON Schema from the
+bundled local `gemini_enterprise_composite_catalog.json` file.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from a2ui.builder.v1_0 import (
     Child,
     ChildList,
     ComponentBuilderNode,
+    DataBinding,
     DynamicBoolean,
     DynamicNumber,
     DynamicString,
@@ -45,6 +49,8 @@ from a2ui.builder.v1_0 import (
 )
 from a2ui.core import A2uiValidationError, Catalog, CatalogApi
 from a2ui.core.schema import AgentToRendererMessage
+from a2ui.parser import to_message_dicts
+from a2ui.processor import CatalogConfig
 from a2ui.transformers.macros import MacroExpander, macro
 from pydantic import BaseModel, TypeAdapter
 
@@ -60,6 +66,7 @@ CATALOG_PATH = (
 _MESSAGE_ADAPTER: TypeAdapter[AgentToRendererMessage] = TypeAdapter(
     AgentToRendererMessage
 )
+_COMPONENT_ENVELOPE_KEYS = frozenset({"createSurface", "updateComponents"})
 
 
 # ---------------------------------------------------------------------------
@@ -226,24 +233,39 @@ class VegaChart(GeminiEnterpriseNode):
     height: Optional[DynamicNumber] = None
 
 
+def bind(path: str) -> DataBinding:
+    """Creates a v1.0 `{"@path": ...}` JSON Pointer binding."""
+    normalized = path.strip()
+    if not normalized.startswith("/"):
+        raise A2uiValidationError(
+            f"Data binding path must start with '/', got {path!r}."
+        )
+    return DataBinding(path=normalized)
+
+
+def formatted(template: str) -> dict[str, Any]:
+    """Builds a v1.0 `formatString` function call interpolating `${/path}` values."""
+    return {"@call": "formatString", "args": {"value": template}}
+
+
 def _event(name: str, context: Optional[dict[str, Any]] = None) -> Action:
     """Creates an A2UI v1.0 event action without stringifying dynamic bindings."""
     return Action(event=ActionEvent(name=name, context=context))
 
 
 # ---------------------------------------------------------------------------
-# Declarative macro parameter sub-models
+# Declarative macro parameter sub-models (no demo fixture defaults)
 # ---------------------------------------------------------------------------
 
 
 class TrendItem(BaseModel):
     """Summary row for a breakout trend."""
 
-    id: str = "trend-1"
+    id: str
     title: str
-    category: str = "Culture"
-    region: str = "Global"
-    growth: str = "+120%"
+    category: str = ""
+    region: str = ""
+    growth: str = ""
     summary: str = ""
 
 
@@ -253,7 +275,7 @@ class VideoItem(BaseModel):
     title: str
     channel: str
     views: str
-    url: str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    url: Optional[str] = None
 
 
 class SourceItem(BaseModel):
@@ -271,7 +293,7 @@ class SocialPostItem(BaseModel):
     platform: str
     caption: str
     views: str
-    sentiment: str = "Positive"
+    sentiment: str = ""
 
 
 class VariantItem(BaseModel):
@@ -280,16 +302,16 @@ class VariantItem(BaseModel):
     name: str
     ratio: str
     dimensions: str
-    status: str = "Aligned"
+    status: str = "Pending"
     notes: str = ""
 
 
 class ComplianceCheckItem(BaseModel):
-    """Single check in the 12-point brand and legal compliance audit."""
+    """Single check in a brand, legal, or quality compliance audit."""
 
     dimension: str
     category: str = "Brand"
-    status: str = "Aligned"
+    status: str = "Pending"
     finding: str = ""
     remediation: str = ""
 
@@ -305,26 +327,26 @@ class MmmChannelItem(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Official A2UI v1.0 `@macro` definitions
+# Official A2UI v1.0 `@macro` definitions (pure templates, two-way `@path`)
 # ---------------------------------------------------------------------------
 
 
 @macro
 def TrendInsightCard(
+    trend_id: str,
     trend_name: DynamicString,
-    category: DynamicString = "Culture",
-    growth_badge: DynamicString = "+180%",
-    summary: DynamicString = "Sustained creator velocity across short- and long-form video.",
-    trend_id: str = "trend-1",
+    category: DynamicString = "",
+    growth_badge: DynamicString = "",
+    summary: DynamicString = "",
 ) -> MaterialCard:
     """Compact summary card for one cultural or market trend.
 
     Args:
+        trend_id: Stable identifier emitted in the `click_trend` action context.
         trend_name: Display title or data binding for the trend.
         category: Category label (e.g. Collectibles, Beverage, Tech).
         growth_badge: Relative growth indicator badge.
         summary: Short 1-2 sentence trend explanation.
-        trend_id: Stable identifier emitted in the `click_trend` action context.
     """
     return MaterialCard(
         appearance="outlined",
@@ -360,15 +382,15 @@ def TrendExplanationCanvas(
     user_participation: DynamicString,
     audience_profile: DynamicString,
     timeline: DynamicString,
-    growth_badge: DynamicString = "+240% search interest",
-    active_tab: int = 0,
-    selected_platform: str = "all",
+    growth_badge: DynamicString = "",
+    tab_path: str = "/trend/active_tab",
+    platform_path: str = "/trend/platform",
     top_videos: Optional[Sequence[VideoItem]] = None,
     sources: Optional[Sequence[SourceItem]] = None,
     social_posts: Optional[Sequence[SocialPostItem]] = None,
     velocity_points: Optional[Sequence[int]] = None,
 ) -> MaterialColumn:
-    """Full Scenario 1 Trend Discovery & Deep-Dive Analysis surface.
+    """Trend discovery and deep-dive analysis surface with two-way tab/filter bindings.
 
     Args:
         trend_name: Trend title or `{"@path": ...}` binding preserved in actions.
@@ -377,9 +399,10 @@ def TrendExplanationCanvas(
         user_participation: How creators and audiences participate.
         audience_profile: Demographics and communities driving growth.
         timeline: Key milestones from emergence to peak velocity.
-        growth_badge: Growth delta pill shown in the header.
-        active_tab: Default tab index (0 = Overview, 1 = Engagement & Social).
-        selected_platform: Active social filter (`all`, `youtube`, `tiktok`).
+        growth_badge: Growth delta label shown in the header.
+        tab_path: Data-model JSON Pointer bound two-way to `MaterialTabs.activeTab`.
+        platform_path: Data-model JSON Pointer bound two-way to `MaterialChips.value`
+            and forwarded in `selectPlatformFilter`.
         top_videos: Representative curated video references.
         sources: Grounded publisher citations.
         social_posts: Ranked social posts table rows.
@@ -388,28 +411,30 @@ def TrendExplanationCanvas(
     videos = list(top_videos or [])
     citations = list(sources or [])
     posts = list(social_posts or [])
-    series = list(velocity_points or [18, 26, 35, 49, 64, 78, 86, 94, 91, 96])
+    series = list(velocity_points or [])
+    tab_binding = bind(tab_path)
+    platform_binding = bind(platform_path)
 
-    video_cards: list[ComponentBuilderNode] = [
-        MaterialCard(
-            appearance="outlined",
-            children=[
-                MaterialText(text=video.title, usageHint="subtitle1"),
-                MaterialText(
-                    text=f"{video.channel} · {video.views}",
-                    usageHint="caption",
-                ),
+    video_cards: list[ComponentBuilderNode] = []
+    for video in videos[:4]:
+        card_children: list[ComponentBuilderNode] = [
+            MaterialText(text=video.title, usageHint="subtitle1"),
+            MaterialText(
+                text=f"{video.channel} · {video.views}",
+                usageHint="caption",
+            ),
+        ]
+        if video.url:
+            card_children.append(
                 MaterialButton(
                     label="Open video",
                     variant="basic",
                     action=_event(
                         "playVideo", {"url": video.url, "title": video.title}
                     ),
-                ),
-            ],
-        )
-        for video in videos[:4]
-    ]
+                )
+            )
+        video_cards.append(MaterialCard(appearance="outlined", children=card_children))
 
     source_rows = [
         {"publisher": src.publisher, "title": src.title, "url": src.url}
@@ -425,33 +450,6 @@ def TrendExplanationCanvas(
         }
         for post in posts
     ]
-
-    vega_values = [
-        {
-            "day": f"D-{len(series) - idx}",
-            "score": score,
-            "window": "Processing" if idx >= max(0, len(series) - 3) else "Verified",
-        }
-        for idx, score in enumerate(series)
-    ]
-    velocity_chart = VegaChart(
-        height=220,
-        spec={
-            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
-            "mark": {"type": "line", "point": True},
-            "data": {"values": vega_values},
-            "encoding": {
-                "x": {"field": "day", "type": "ordinal", "title": "Day"},
-                "y": {
-                    "field": "score",
-                    "type": "quantitative",
-                    "title": "Relative Interest",
-                    "scale": {"domain": [0, 100]},
-                },
-                "color": {"field": "window", "type": "nominal"},
-            },
-        },
-    )
 
     overview_children: list[ComponentBuilderNode] = [
         MaterialCard(
@@ -526,27 +524,44 @@ def TrendExplanationCanvas(
             )
         )
 
-    engagement_children: list[ComponentBuilderNode] = [
-        MaterialCard(
-            appearance="outlined",
-            children=[
-                MaterialText(
-                    text="Engagement Velocity (Verified vs. Processing Window)",
-                    usageHint="h4",
+    velocity_block: ComponentBuilderNode
+    if series:
+        vega_values = [
+            {
+                "day": f"D-{len(series) - idx}",
+                "score": score,
+                "window": (
+                    "Processing" if idx >= max(0, len(series) - 3) else "Verified"
                 ),
-                velocity_chart,
-            ],
-        ),
-        MaterialChips(
-            value=selected_platform,
-            options=[
-                SelectOption(label="All Platforms", value="all"),
-                SelectOption(label="YouTube", value="youtube"),
-                SelectOption(label="TikTok", value="tiktok"),
-            ],
-            action=_event("selectPlatformFilter", {"trend_name": trend_name}),
-        ),
-        MaterialTable(
+            }
+            for idx, score in enumerate(series)
+        ]
+        velocity_block = VegaChart(
+            height=220,
+            spec={
+                "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+                "mark": {"type": "line", "point": True},
+                "data": {"values": vega_values},
+                "encoding": {
+                    "x": {"field": "day", "type": "ordinal", "title": "Day"},
+                    "y": {
+                        "field": "score",
+                        "type": "quantitative",
+                        "title": "Relative Interest",
+                        "scale": {"domain": [0, 100]},
+                    },
+                    "color": {"field": "window", "type": "nominal"},
+                },
+            },
+        )
+    else:
+        velocity_block = MaterialText(
+            text="No engagement velocity points provided yet.", usageHint="body2"
+        )
+
+    social_block: ComponentBuilderNode
+    if post_rows:
+        social_block = MaterialTable(
             caption="Ranked social video posts",
             columns=[
                 TableColumn(header="Creator", field="creator"),
@@ -555,15 +570,37 @@ def TrendExplanationCanvas(
                 TableColumn(header="Views", field="views"),
                 TableColumn(header="Sentiment", field="sentiment"),
             ],
-            rows=post_rows
-            or [{
-                "creator": "@creator_sample",
-                "platform": "YouTube",
-                "caption": "Hands-on walkthrough and first impressions.",
-                "views": "1.2M",
-                "sentiment": "Positive",
-            }],
+            rows=post_rows,
+        )
+    else:
+        social_block = MaterialText(
+            text="No social video posts provided yet.", usageHint="body2"
+        )
+
+    engagement_children: list[ComponentBuilderNode] = [
+        MaterialCard(
+            appearance="outlined",
+            children=[
+                MaterialText(
+                    text="Engagement Velocity (Verified vs. Processing Window)",
+                    usageHint="h4",
+                ),
+                velocity_block,
+            ],
         ),
+        MaterialChips(
+            value=platform_binding,
+            options=[
+                SelectOption(label="All Platforms", value="all"),
+                SelectOption(label="YouTube", value="youtube"),
+                SelectOption(label="TikTok", value="tiktok"),
+            ],
+            action=_event(
+                "selectPlatformFilter",
+                {"trend_name": trend_name, "platform": platform_binding},
+            ),
+        ),
+        social_block,
     ]
 
     return MaterialColumn(
@@ -591,7 +628,7 @@ def TrendExplanationCanvas(
             ),
             MaterialDivider(),
             MaterialTabs(
-                activeTab=active_tab,
+                activeTab=tab_binding,
                 tabs=[
                     MaterialTabEntry(
                         label="Overview & Grounding",
@@ -610,7 +647,7 @@ def TrendExplanationCanvas(
 @macro
 def TopTrendsBoard(
     heading: DynamicString = "Explore Breakout Trends",
-    subtitle: DynamicString = "Ranked cultural and search momentum signals.",
+    subtitle: DynamicString = "",
     trends: Optional[Sequence[TrendItem]] = None,
 ) -> MaterialColumn:
     """Gallery listing breakout trends with click-through actions.
@@ -622,34 +659,16 @@ def TopTrendsBoard(
     """
     items = list(trends or [])
     cards: list[ComponentBuilderNode] = [
-        MaterialCard(
-            appearance="outlined",
-            children=[
-                MaterialRow(
-                    justify="spaceBetween",
-                    align="center",
-                    children=[
-                        MaterialText(text=item.title, usageHint="h4"),
-                        MaterialText(text=item.growth, usageHint="caption"),
-                    ],
-                ),
-                MaterialText(
-                    text=f"{item.category} · {item.region}",
-                    usageHint="subtitle2",
-                ),
-                MaterialText(
-                    text=item.summary or "Breakout momentum.", usageHint="body2"
-                ),
-                MaterialButton(
-                    label="Deep-dive trend",
-                    variant="stroked",
-                    color="primary",
-                    action=_event(
-                        "click_trend",
-                        {"trend_id": item.id, "trend_name": item.title},
-                    ),
-                ),
-            ],
+        TrendInsightCard(
+            trend_id=item.id,
+            trend_name=item.title,
+            category=(
+                f"{item.category} · {item.region}"
+                if item.category and item.region
+                else (item.category or item.region)
+            ),
+            growth_badge=item.growth,
+            summary=item.summary,
         )
         for item in items
     ]
@@ -668,19 +687,21 @@ def TopTrendsBoard(
 @macro
 def CampaignOverviewBoard(
     campaign_title: DynamicString,
-    plan_status: DynamicString = "In Review",
-    total_budget_label: DynamicString = "$500K",
-    projected_roas_label: DynamicString = "4.2x",
-    spotlight_trend: DynamicString = "Rising collector collaboration velocity.",
+    plan_status: DynamicString = "Draft",
+    total_budget_label: DynamicString = "TBD",
+    projected_roas_label: DynamicString = "TBD",
+    spotlight_trend: DynamicString = "",
+    readiness_pct: DynamicNumber = 0,
 ) -> MaterialCard:
     """Executive overview card summarizing campaign readiness and KPIs.
 
     Args:
         campaign_title: Name of the campaign.
         plan_status: Current workflow status badge.
-        total_budget_label: Formatted total budget label.
-        projected_roas_label: Expected return on ad spend.
+        total_budget_label: Formatted total budget label or binding.
+        projected_roas_label: Expected return on ad spend or binding.
         spotlight_trend: One-line summary of the anchor trend.
+        readiness_pct: Completion readiness percentage (0-100) or data binding.
     """
     return MaterialCard(
         appearance="raised",
@@ -712,7 +733,9 @@ def CampaignOverviewBoard(
                 ]
             ),
             MaterialText(text=spotlight_trend, usageHint="body1"),
-            MaterialProgressBar(value=72, mode="determinate", color="primary"),
+            MaterialProgressBar(
+                value=readiness_pct, mode="determinate", color="primary"
+            ),
         ],
     )
 
@@ -849,89 +872,77 @@ def AssetApprovalCard(
 @macro
 def CampaignOptimizationPanel(
     heading: DynamicString = "Marketing Mix Modeling (MMM) Optimization",
-    total_budget_k: int = 500,
+    budget_path: str = "/mmm/total_budget_k",
+    min_budget_k: int = 100,
+    max_budget_k: int = 2000,
+    step_k: int = 25,
     channels: Optional[Sequence[MmmChannelItem]] = None,
 ) -> MaterialCard:
-    """Interactive budget slider and channel ROAS comparison panel.
+    """Interactive budget slider and channel ROAS panel with two-way `@path` binding.
+
+    Dragging the slider updates `budget_path` in the renderer data model, which
+    re-evaluates the formatted heading label and sends the updated value in the
+    `applyMmmOptimization` action context.
 
     Args:
         heading: Panel title.
-        total_budget_k: Total campaign budget in thousands of USD.
+        budget_path: Data-model JSON Pointer bound two-way to slider, label, and action.
+        min_budget_k: Minimum slider budget (thousands of USD).
+        max_budget_k: Maximum slider budget (thousands of USD).
+        step_k: Slider increment step (thousands of USD).
         channels: Channel-level allocation and ROAS projections.
     """
+    budget_binding = bind(budget_path)
     rows = list(channels or [])
-    if not rows:
-        rows = [
-            MmmChannelItem(
-                channel="YouTube Shorts",
-                current_pct=30,
-                recommended_pct=40,
-                current_roas="3.8x",
-                projected_roas="4.6x",
-            ),
-            MmmChannelItem(
-                channel="Demand Gen",
-                current_pct=25,
-                recommended_pct=30,
-                current_roas="3.4x",
-                projected_roas="4.1x",
-            ),
-            MmmChannelItem(
-                channel="Search",
-                current_pct=30,
-                recommended_pct=20,
-                current_roas="4.0x",
-                projected_roas="4.2x",
-            ),
-            MmmChannelItem(
-                channel="Display",
-                current_pct=15,
-                recommended_pct=10,
-                current_roas="2.1x",
-                projected_roas="2.5x",
-            ),
-        ]
+    table_or_empty: ComponentBuilderNode
+    if rows:
+        table_or_empty = MaterialTable(
+            caption="Channel allocation and projected ROAS",
+            columns=[
+                TableColumn(header="Channel", field="channel"),
+                TableColumn(header="Current %", field="current_pct"),
+                TableColumn(header="Recommended %", field="recommended_pct"),
+                TableColumn(header="Current ROAS", field="current_roas"),
+                TableColumn(header="Projected ROAS", field="projected_roas"),
+            ],
+            rows=[
+                {
+                    "channel": item.channel,
+                    "current_pct": f"{item.current_pct}%",
+                    "recommended_pct": f"{item.recommended_pct}%",
+                    "current_roas": item.current_roas,
+                    "projected_roas": item.projected_roas,
+                }
+                for item in rows
+            ],
+        )
+    else:
+        table_or_empty = MaterialText(
+            text="No channel allocation rows provided yet.", usageHint="body2"
+        )
+
     return MaterialCard(
         appearance="outlined",
         children=[
             MaterialText(text=heading, usageHint="h3"),
             MaterialText(
-                text=f"Total Budget Scenario: ${total_budget_k}K",
+                text=formatted(f"Total Budget Scenario: ${{{budget_path}}}K"),
                 usageHint="subtitle2",
             ),
             MaterialSlider(
-                value=total_budget_k,
-                min=100,
-                max=2000,
-                step=25,
+                value=budget_binding,
+                min=min_budget_k,
+                max=max_budget_k,
+                step=step_k,
                 ariaLabel="Total campaign budget in thousands",
             ),
-            MaterialTable(
-                caption="Channel allocation and projected ROAS",
-                columns=[
-                    TableColumn(header="Channel", field="channel"),
-                    TableColumn(header="Current %", field="current_pct"),
-                    TableColumn(header="Recommended %", field="recommended_pct"),
-                    TableColumn(header="Current ROAS", field="current_roas"),
-                    TableColumn(header="Projected ROAS", field="projected_roas"),
-                ],
-                rows=[
-                    {
-                        "channel": item.channel,
-                        "current_pct": f"{item.current_pct}%",
-                        "recommended_pct": f"{item.recommended_pct}%",
-                        "current_roas": item.current_roas,
-                        "projected_roas": item.projected_roas,
-                    }
-                    for item in rows
-                ],
-            ),
+            table_or_empty,
             MaterialButton(
                 label="Apply recommended mix",
                 variant="raised",
                 color="primary",
                 action=_event(
-                    "applyMmmOptimization", {"total_budget_k": total_budget_k}
+                    "applyMmmOptimization", {"total_budget_k": budget_binding}
                 ),
             ),
         ],
@@ -941,30 +952,90 @@ def CampaignOptimizationPanel(
 @macro
 def CampaignStudioShell(
     campaign_title: DynamicString,
-    campaign_subtitle: DynamicString = "End-to-end A2UI v1.0 multi-agent marketing workspace.",
-    active_tab: int = 0,
-    plan_status: DynamicString = "In Review",
-    total_budget_k: int = 500,
-    spotlight_trend: DynamicString = "LEGO Icons Dragon Ball Shenron Set (+240%)",
-    persona_summary: DynamicString = "Adult anime & collector-tier builders (18-44, 58% share).",
-    brief_objective: DynamicString = "Drive launch-week awareness and Demand Gen conversions.",
-    asset_summary: DynamicString = "4 multi-ratio ad variants queued for compliance sign-off.",
+    campaign_subtitle: DynamicString = "",
+    plan_status: DynamicString = "Draft",
+    tab_path: str = "/studio/active_tab",
+    budget_path: str = "/mmm/total_budget_k",
+    projected_roas_label: DynamicString = "TBD",
+    readiness_pct: DynamicNumber = 0,
+    spotlight_trend_id: str = "anchor-trend",
+    spotlight_trend_name: DynamicString = "No anchor trend selected",
+    spotlight_trend_growth: DynamicString = "",
+    spotlight_trend_summary: DynamicString = "",
+    persona_name: DynamicString = "Primary Audience",
+    persona_share: DynamicString = "",
+    persona_channels: DynamicString = "",
+    persona_motivation: DynamicString = "",
+    persona_hook: DynamicString = "",
+    brief_objective: DynamicString = "",
+    brief_message: DynamicString = "",
+    brief_kpis: DynamicString = "",
+    brief_deliverables: DynamicString = "",
+    featured_asset_title: DynamicString = "Hero Variant",
+    featured_asset_format: DynamicString = "",
+    featured_asset_status: DynamicString = "Pending",
+    featured_asset_url: DynamicString = "",
+    featured_asset_notes: DynamicString = "",
     mmm_channels: Optional[Sequence[MmmChannelItem]] = None,
 ) -> MaterialColumn:
-    """Six-tab Campaign Studio workspace shell.
+    """Six-tab Campaign Studio workspace composing the stage macros directly.
+
+    Demonstrates nested macro composition by reusing `CampaignOverviewBoard`,
+    `TrendInsightCard`, `PersonaInsightsCard`, `CreativeBriefCard`,
+    `AssetApprovalCard`, and `CampaignOptimizationPanel` with shared `@path`
+    data bindings instead of duplicating stage UI.
 
     Args:
         campaign_title: Campaign heading.
         campaign_subtitle: Supporting sub-heading.
-        active_tab: Active tab index (0..5).
         plan_status: Status label.
-        total_budget_k: Total budget in thousands of USD.
-        spotlight_trend: Highlighted anchor trend text.
-        persona_summary: Primary persona highlight.
+        tab_path: Data-model JSON Pointer bound two-way to `MaterialTabs.activeTab`.
+        budget_path: Data-model JSON Pointer shared by overview KPI and MMM slider.
+        projected_roas_label: Expected return on ad spend label.
+        readiness_pct: Campaign readiness progress (0-100) or data binding.
+        spotlight_trend_id: Identifier for the anchor trend card action.
+        spotlight_trend_name: Anchor trend display name.
+        spotlight_trend_growth: Anchor trend growth indicator.
+        spotlight_trend_summary: Anchor trend short summary.
+        persona_name: Primary audience segment name.
+        persona_share: Primary audience share label.
+        persona_channels: Primary media channels.
+        persona_motivation: Key purchase or engagement driver.
+        persona_hook: Recommended messaging hook.
         brief_objective: Campaign brief objective.
-        asset_summary: Creative readiness highlight.
-        mmm_channels: Optional channel allocation rows for the Optimize tab.
+        brief_message: Core campaign proposition.
+        brief_kpis: Target KPI summary.
+        brief_deliverables: Required deliverable list.
+        featured_asset_title: Featured asset title for approval tab.
+        featured_asset_format: Featured asset channel format.
+        featured_asset_status: Current review status.
+        featured_asset_url: Optional preview image URL for the featured asset.
+        featured_asset_notes: Reviewer notes on the featured asset.
+        mmm_channels: Channel allocation rows passed into `CampaignOptimizationPanel`.
     """
+    tab_binding = bind(tab_path)
+    budget_label = formatted(f"${{{budget_path}}}K")
+    asset_tab_content: ComponentBuilderNode
+    if featured_asset_url:
+        asset_tab_content = AssetApprovalCard(
+            asset_title=featured_asset_title,
+            ad_format=featured_asset_format,
+            compliance_status=featured_asset_status,
+            preview_url=featured_asset_url,
+            notes=featured_asset_notes,
+        )
+    else:
+        asset_tab_content = MaterialCard(
+            appearance="outlined",
+            children=[
+                MaterialText(text="Creative Queue", usageHint="h4"),
+                MaterialText(
+                    text=featured_asset_notes or "No creative assets queued yet.",
+                    usageHint="body2",
+                ),
+            ],
+        )
+
     return MaterialColumn(
         children=[
             MaterialRow(
@@ -982,123 +1053,57 @@ def CampaignStudioShell(
             ),
             MaterialDivider(),
             MaterialTabs(
-                activeTab=active_tab,
+                activeTab=tab_binding,
                 tabs=[
                     MaterialTabEntry(
                         label="Overview",
-                        content=MaterialCard(
-                            appearance="raised",
-                            children=[
-                                MaterialText(text="Campaign Readiness", usageHint="h4"),
-                                MaterialText(text=spotlight_trend, usageHint="body1"),
-                                MaterialProgressBar(value=75, mode="determinate"),
-                            ],
+                        content=CampaignOverviewBoard(
+                            campaign_title=campaign_title,
+                            plan_status=plan_status,
+                            total_budget_label=budget_label,
+                            projected_roas_label=projected_roas_label,
+                            spotlight_trend=spotlight_trend_name,
+                            readiness_pct=readiness_pct,
                         ),
                     ),
                     MaterialTabEntry(
                         label="Explore Trends",
-                        content=MaterialCard(
-                            appearance="outlined",
-                            children=[
-                                MaterialText(text="Anchor Trend", usageHint="h4"),
-                                MaterialText(text=spotlight_trend, usageHint="body1"),
-                            ],
+                        content=TrendInsightCard(
+                            trend_id=spotlight_trend_id,
+                            trend_name=spotlight_trend_name,
+                            growth_badge=spotlight_trend_growth,
+                            summary=spotlight_trend_summary,
                         ),
                     ),
                     MaterialTabEntry(
                         label="Personas",
-                        content=MaterialCard(
-                            appearance="outlined",
-                            children=[
-                                MaterialText(text="Target Personas", usageHint="h4"),
-                                MaterialText(text=persona_summary, usageHint="body1"),
-                            ],
+                        content=PersonaInsightsCard(
+                            persona_name=persona_name,
+                            audience_share=persona_share,
+                            channels=persona_channels,
+                            motivation=persona_motivation,
+                            creative_hook=persona_hook,
                         ),
                     ),
                     MaterialTabEntry(
                         label="Campaign Brief",
-                        content=MaterialCard(
-                            appearance="outlined",
-                            children=[
-                                MaterialText(text="Master Brief", usageHint="h4"),
-                                MaterialText(text=brief_objective, usageHint="body1"),
-                                MaterialButton(
-                                    label="Approve brief",
-                                    variant="raised",
-                                    color="primary",
-                                    action=_event(
-                                        "approveBrief",
-                                        {"campaign_title": campaign_title},
-                                    ),
-                                ),
-                            ],
+                        content=CreativeBriefCard(
+                            brief_title=campaign_title,
+                            objective=brief_objective,
+                            core_message=brief_message,
+                            kpis=brief_kpis,
+                            deliverables=brief_deliverables,
                         ),
                     ),
                     MaterialTabEntry(
                         label="Assets & Approvals",
-                        content=MaterialCard(
-                            appearance="outlined",
-                            children=[
-                                MaterialText(text="Creative Queue", usageHint="h4"),
-                                MaterialText(text=asset_summary, usageHint="body1"),
-                            ],
-                        ),
+                        content=asset_tab_content,
                     ),
                     MaterialTabEntry(
                         label="Optimize & MMM",
-                        content=MaterialColumn(
-                            children=[
-                                MaterialText(
-                                    text=f"Scenario Budget: ${total_budget_k}K",
-                                    usageHint="h4",
-                                ),
-                                MaterialTable(
-                                    caption="Channel allocation mix",
-                                    columns=[
-                                        TableColumn(header="Channel", field="channel"),
-                                        TableColumn(
-                                            header="Current %", field="current"
-                                        ),
-                                        TableColumn(header="Target %", field="target"),
-                                        TableColumn(header="ROAS", field="roas"),
-                                    ],
-                                    rows=[
-                                        {
-                                            "channel": ch.channel,
-                                            "current": f"{ch.current_pct}%",
-                                            "target": f"{ch.recommended_pct}%",
-                                            "roas": ch.projected_roas,
-                                        }
-                                        for ch in (
-                                            list(mmm_channels)
-                                            if mmm_channels
-                                            else [
-                                                MmmChannelItem(
-                                                    channel="YouTube",
-                                                    current_pct=40,
-                                                    recommended_pct=45,
-                                                    current_roas="3.9x",
-                                                    projected_roas="4.5x",
-                                                ),
-                                                MmmChannelItem(
-                                                    channel="Demand Gen",
-                                                    current_pct=30,
-                                                    recommended_pct=35,
-                                                    current_roas="3.5x",
-                                                    projected_roas="4.2x",
-                                                ),
-                                                MmmChannelItem(
-                                                    channel="Search",
-                                                    current_pct=30,
-                                                    recommended_pct=20,
-                                                    current_roas="4.1x",
-                                                    projected_roas="4.3x",
-                                                ),
-                                            ]
-                                        )
-                                    ],
-                                ),
-                            ]
+                        content=CampaignOptimizationPanel(
+                            budget_path=budget_path,
+                            channels=mmm_channels,
                         ),
                     ),
                 ],
@@ -1112,16 +1117,16 @@ def AssetStudioCanvas(
     campaign_name: DynamicString,
     headline: DynamicString,
     description: DynamicString,
-    ad_format: DynamicString = "Demand Gen (single image)",
-    brand_guideline: DynamicString = "Core Brand Guidelines",
-    language: DynamicString = "English (US)",
-    compliance_summary: DynamicString = "1 Critical · 1 Suggestion · 1 Aligned",
+    ad_format: DynamicString = "",
+    brand_guideline: DynamicString = "",
+    language: DynamicString = "",
+    compliance_summary: DynamicString = "Pending review",
     version_number: int = 1,
-    active_tab: int = 0,
+    tab_path: str = "/asset_studio/active_tab",
     variants: Optional[Sequence[VariantItem]] = None,
     compliance_checks: Optional[Sequence[ComplianceCheckItem]] = None,
 ) -> MaterialColumn:
-    """Scenario 2 Creative Asset Studio & Brand/Legal Compliance surface.
+    """Creative Asset Studio and brand/legal compliance review surface.
 
     Args:
         campaign_name: Campaign title or dynamic binding.
@@ -1132,63 +1137,67 @@ def AssetStudioCanvas(
         language: Target localization language.
         compliance_summary: Summary count of compliance check severities.
         version_number: Creative revision number (v1, v2, ...).
-        active_tab: Active tab index (0 = Variants, 1 = Compliance, 2 = Guidance).
+        tab_path: Data-model JSON Pointer bound two-way to `MaterialTabs.activeTab`.
         variants: Multi-aspect-ratio variant specifications.
         compliance_checks: Brand, legal, and quality compliance audit items.
     """
-    variant_list = list(variants or []) or [
-        VariantItem(
-            name="Landscape Hero",
-            ratio="1.91:1",
-            dimensions="1200 x 628",
-            status="Suggestion",
-            notes="Keep headline inside 12% outer safe zone.",
-        ),
-        VariantItem(
-            name="Square Feed",
-            ratio="1:1",
-            dimensions="1200 x 1200",
-            status="Aligned",
-            notes="Centered focal subject with high contrast.",
-        ),
-        VariantItem(
-            name="Vertical Social",
-            ratio="4:5",
-            dimensions="960 x 1200",
-            status="Aligned",
-            notes="Balanced margin above CTA bar.",
-        ),
-        VariantItem(
-            name="Shorts & Stories",
-            ratio="9:16",
-            dimensions="1080 x 1920",
-            status="Critical",
-            notes="Unsubstantiated superlative in overlay copy.",
-        ),
-    ]
-    checks = list(compliance_checks or []) or [
-        ComplianceCheckItem(
-            dimension="Claim Substantiation",
-            category="Legal",
-            status="Critical",
-            finding="Avoid absolute superlatives without cited proof.",
-            remediation="Replace absolute claim with verifiable product phrasing.",
-        ),
-        ComplianceCheckItem(
-            dimension="Safe-Zone Margins",
-            category="Quality",
-            status="Suggestion",
-            finding="Bottom text sits near the 9:16 overlay region.",
-            remediation="Preserve 15% bottom margin for platform UI chrome.",
-        ),
-        ComplianceCheckItem(
-            dimension="Brand Voice & Tone",
-            category="Brand",
-            status="Aligned",
-            finding="Clear, customer-focused copy aligned with guidelines.",
-            remediation="None required.",
-        ),
-    ]
+    variant_list = list(variants or [])
+    checks = list(compliance_checks or [])
+    tab_binding = bind(tab_path)
+
+    variants_content: ComponentBuilderNode
+    if variant_list:
+        variants_content = MaterialTable(
+            caption="Generated multi-ratio variants",
+            columns=[
+                TableColumn(header="Variant", field="name"),
+                TableColumn(header="Ratio", field="ratio"),
+                TableColumn(header="Dimensions", field="dimensions"),
+                TableColumn(header="Status", field="status"),
+                TableColumn(header="Notes", field="notes"),
+            ],
+            rows=[
+                {
+                    "name": item.name,
+                    "ratio": item.ratio,
+                    "dimensions": item.dimensions,
+                    "status": item.status,
+                    "notes": item.notes,
+                }
+                for item in variant_list
+            ],
+        )
+    else:
+        variants_content = MaterialText(
+            text="No aspect-ratio variants generated yet.", usageHint="body2"
+        )
+
+    checks_content: ComponentBuilderNode
+    if checks:
+        checks_content = MaterialTable(
+            caption="Brand, legal, and quality compliance audit",
+            columns=[
+                TableColumn(header="Dimension", field="dimension"),
+                TableColumn(header="Category", field="category"),
+                TableColumn(header="Status", field="status"),
+                TableColumn(header="Finding", field="finding"),
+                TableColumn(header="Remediation", field="remediation"),
+            ],
+            rows=[
+                {
+                    "dimension": chk.dimension,
+                    "category": chk.category,
+                    "status": chk.status,
+                    "finding": chk.finding,
+                    "remediation": chk.remediation,
+                }
+                for chk in checks
+            ],
+        )
+    else:
+        checks_content = MaterialText(
+            text="No compliance checks run yet.", usageHint="body2"
+        )
 
     return MaterialColumn(
         children=[
@@ -1203,7 +1212,7 @@ def AssetStudioCanvas(
                         ]
                     ),
                     MaterialButton(
-                        label="Generate v2 Brand-Safe Remix",
+                        label=f"Generate v{version_number + 1} Brand-Safe Remix",
                         variant="raised",
                         color="primary",
                         action=_event(
@@ -1233,53 +1242,15 @@ def AssetStudioCanvas(
                 ],
             ),
             MaterialTabs(
-                activeTab=active_tab,
+                activeTab=tab_binding,
                 tabs=[
                     MaterialTabEntry(
                         label="Aspect-Ratio Variants",
-                        content=MaterialTable(
-                            caption="Generated multi-ratio variants",
-                            columns=[
-                                TableColumn(header="Variant", field="name"),
-                                TableColumn(header="Ratio", field="ratio"),
-                                TableColumn(header="Dimensions", field="dimensions"),
-                                TableColumn(header="Status", field="status"),
-                                TableColumn(header="Notes", field="notes"),
-                            ],
-                            rows=[
-                                {
-                                    "name": item.name,
-                                    "ratio": item.ratio,
-                                    "dimensions": item.dimensions,
-                                    "status": item.status,
-                                    "notes": item.notes,
-                                }
-                                for item in variant_list
-                            ],
-                        ),
+                        content=variants_content,
                     ),
                     MaterialTabEntry(
                         label="Compliance Audit",
-                        content=MaterialTable(
-                            caption="Brand, legal, and quality compliance audit",
-                            columns=[
-                                TableColumn(header="Dimension", field="dimension"),
-                                TableColumn(header="Category", field="category"),
-                                TableColumn(header="Status", field="status"),
-                                TableColumn(header="Finding", field="finding"),
-                                TableColumn(header="Remediation", field="remediation"),
-                            ],
-                            rows=[
-                                {
-                                    "dimension": chk.dimension,
-                                    "category": chk.category,
-                                    "status": chk.status,
-                                    "finding": chk.finding,
-                                    "remediation": chk.remediation,
-                                }
-                                for chk in checks
-                            ],
-                        ),
+                        content=checks_content,
                     ),
                     MaterialTabEntry(
                         label="Brand Standards & Quality Guidance",
@@ -1338,6 +1309,14 @@ def load_base_catalog() -> Catalog:
     return Catalog.from_json(raw)
 
 
+@functools.lru_cache(maxsize=1)
+def get_base_catalog_config() -> CatalogConfig:
+    """Returns a `CatalogConfig` wrapping the bundled v1.0 composite catalog."""
+    return CatalogConfig.from_path(
+        str(CATALOG_PATH), protocol_version=A2UI_PROTOCOL_VERSION
+    )
+
+
 def create_macro_expander(
     *,
     passthrough_components: Optional[Sequence[str]] = None,
@@ -1360,21 +1339,6 @@ def get_inference_catalog() -> CatalogApi:
     base_catalog = load_base_catalog()
     expander = create_macro_expander()
     return expander.transform_to_inference_catalog(base_catalog)
-
-
-def format_macro_catalog_prompt_snippet(
-    macro_names: Optional[Sequence[str]] = None,
-) -> str:
-    """Formats concise synthesized JSON Schemas for injection into agent prompts."""
-    inf_json = get_inference_catalog().to_json()
-    all_components: Mapping[str, Any] = inf_json.get("components", {})
-    selected = list(macro_names) if macro_names else sorted(MACRO_NAMES)
-    subset = {name: all_components[name] for name in selected if name in all_components}
-    return (
-        "Allowed A2UI v1.0 macro schemas (every component MUST include a unique string "
-        '`id` and `component` name; use `{"@path": "/..."}` for dynamic bindings):\n'
-        + json.dumps(subset, indent=2)
-    )
 
 
 def _assert_unique_component_ids(components: Sequence[Any], *, stage: str) -> None:
@@ -1401,39 +1365,55 @@ def expand_macro_messages(
     *,
     expander: Optional[MacroExpander] = None,
 ) -> list[dict[str, Any]]:
-    """Validates pre-conditions and lowers macro messages into v1.0 primitives."""
+    """Lowers macro component envelopes to v1.0 primitives using `to_message_dicts`.
+
+    Non-component envelopes (such as `updateDataModel` and `deleteSurface`) pass
+    through verbatim so v1.0 key deletions (`"value": null`) are preserved.
+    """
     active_expander = expander or create_macro_expander(on_error="raise")
-    typed_messages: list[AgentToRendererMessage] = []
+    lowered: list[dict[str, Any]] = []
+
     for index, raw_msg in enumerate(messages):
         if not isinstance(raw_msg, Mapping):
             raise A2uiValidationError(f"Message {index} must be a JSON object.")
-        if "updateComponents" in raw_msg and isinstance(
-            raw_msg["updateComponents"], Mapping
+
+        msg_dict = dict(raw_msg)
+        envelope_keys = set(msg_dict.keys()) - {"version"}
+        if not (envelope_keys & _COMPONENT_ENVELOPE_KEYS):
+            # Pass non-component envelopes (e.g. updateDataModel with value=None)
+            # straight through without routing through MacroExpander.
+            lowered.append(msg_dict)
+            continue
+
+        if "updateComponents" in msg_dict and isinstance(
+            msg_dict["updateComponents"], Mapping
         ):
-            raw_comps = raw_msg["updateComponents"].get("components", [])
+            raw_comps = msg_dict["updateComponents"].get("components", [])
             if isinstance(raw_comps, list):
                 _assert_unique_component_ids(raw_comps, stage="input updateComponents")
-        if "createSurface" in raw_msg and isinstance(raw_msg["createSurface"], Mapping):
-            inline_comps = raw_msg["createSurface"].get("components")
+        if "createSurface" in msg_dict and isinstance(
+            msg_dict["createSurface"], Mapping
+        ):
+            inline_comps = msg_dict["createSurface"].get("components")
             if isinstance(inline_comps, list):
                 _assert_unique_component_ids(inline_comps, stage="input createSurface")
-        typed_messages.append(_MESSAGE_ADAPTER.validate_python(dict(raw_msg)))
 
-    lowered_models = active_expander.transform_to_transport(typed_messages)
-    lowered = [
-        msg.model_dump(by_alias=True, exclude_none=True) for msg in lowered_models
-    ]
-    for msg in lowered:
-        if "updateComponents" in msg:
-            _assert_unique_component_ids(
-                msg["updateComponents"].get("components", []),
-                stage="expanded updateComponents",
-            )
-        if "createSurface" in msg and isinstance(
-            msg["createSurface"].get("components"), list
-        ):
-            _assert_unique_component_ids(
-                msg["createSurface"]["components"],
-                stage="expanded createSurface",
-            )
+        typed = _MESSAGE_ADAPTER.validate_python(msg_dict)
+        expanded_models = active_expander.transform_to_transport([typed])
+        expanded_dicts = to_message_dicts(expanded_models)
+        for out_msg in expanded_dicts:
+            if "updateComponents" in out_msg:
+                _assert_unique_component_ids(
+                    out_msg["updateComponents"].get("components", []),
+                    stage="expanded updateComponents",
+                )
+            if "createSurface" in out_msg and isinstance(
+                out_msg["createSurface"].get("components"), list
+            ):
+                _assert_unique_component_ids(
+                    out_msg["createSurface"]["components"],
+                    stage="expanded createSurface",
+                )
+            lowered.append(out_msg)
+
     return lowered

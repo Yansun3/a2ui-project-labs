@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ADK multi-agent orchestrator, strict A2UI v1.0 validator, and deployment helper."""
+"""ADK multi-agent orchestrator, `a2ui-adk`/`a2ui-a2a` wiring, and Express DSL helpers."""
 
 from __future__ import annotations
 
@@ -24,37 +24,57 @@ import functools
 import json
 import os
 from pathlib import Path
-import time
 from typing import Any, Optional
-import urllib.parse
 
-from a2ui.core import (
-    A2uiValidationError,
-    PayloadValidator,
-    STRICT_VALIDATION,
-    get_agent_to_renderer_schema_map,
-    get_common_types_schema_map,
+from a2a import types as a2a_types
+from a2ui.a2a import (
+    A2UI_MIME_TYPE,
+    create_a2ui_parts,
+    get_a2ui_agent_extension,
+    get_a2ui_messages,
+    is_a2ui_part,
+    renderer_capabilities_from_message,
 )
-from a2ui.core.validation import SchemaValidator
-from a2ui.utils import RendererState
-from google.adk import agents as adk_agents
-from google.adk.tools import FunctionTool, ToolContext
+from a2ui.adk import (
+    A2uiEventConverter,
+    A2uiInstruction,
+    A2uiProcessorStore,
+    SendA2uiToClientToolset,
+)
+from a2ui.core import A2uiCatalogError, A2uiValidationError
+from a2ui.core.schema import AgentToRendererMessage
+from a2ui.inference_formats import ExpressFormatFactory, to_message_models
+from a2ui.parser import A2uiPart, TextPart, to_message_dicts
+from a2ui.processor import A2uiRequestProcessor
+from a2ui.utils import (
+    RendererState,
+    read_renderer_capabilities,
+    resolve_catalogs,
+    validate_payload,
+)
 from google import genai
+from google.adk import agents as adk_agents
+from google.adk.a2a.executor.a2a_agent_executor import (
+    A2aAgentExecutor,
+    A2aAgentExecutorConfig,
+)
+from google.adk.runners import Runner
 from google.genai import types as genai_types
-import referencing
-import referencing.jsonschema
 
 import a2ui_macros
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 AGENT_CARD_PATH = PACKAGE_DIR / "config" / "agent_card.json"
-SKILL_MD_PATH = PACKAGE_DIR / "skills" / "campaign-studio-a2ui" / "SKILL.md"
 
 A2UI_PROTOCOL_VERSION = a2ui_macros.A2UI_PROTOCOL_VERSION
-A2UI_MIME_TYPE = "application/a2ui+json"
-A2UI_V1_EXTENSION_URI = "https://a2ui.org/a2a-extension/a2ui/v1.0"
 COMPOSITE_CATALOG_ID = a2ui_macros.COMPOSITE_CATALOG_ID
-TURN_METADATA_STATE_KEY = "a2ui_turn_metadata"
+
+ALLOWED_EXPRESS_MESSAGES: tuple[str, ...] = (
+    "createSurface",
+    "updateComponents",
+    "updateDataModel",
+    "deleteSurface",
+)
 
 # Strictly outbound agent-to-renderer A2UI v1.0 message envelopes.
 # Renderer-to-agent envelopes (action, error, callAgentFunction,
@@ -70,114 +90,58 @@ AGENT_TO_RENDERER_ENVELOPE_KEYS = frozenset({
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 FALLBACK_GEMINI_MODEL = "gemini-2.5-flash-lite"
-DEFAULT_IMAGE_MODEL = "imagen-3.0-generate-002"
-DEFAULT_VEO_MODEL = "veo-2.0-generate-001"
-ALLOWED_VIDEO_DOMAINS = ("youtube.com", "youtu.be", "tiktok.com", "vimeo.com")
 
 
 # ---------------------------------------------------------------------------
-# Strict URL and hostname validation
-# ---------------------------------------------------------------------------
-
-
-def _host_matches_domain(hostname: str, domain: str) -> bool:
-    """Matches exact host or strict subdomain (rejects `evil-youtube.com`)."""
-    normalized_host = hostname.lower().rstrip(".")
-    normalized_domain = domain.lower().lstrip(".")
-    return normalized_host == normalized_domain or normalized_host.endswith(
-        f".{normalized_domain}"
-    )
-
-
-def is_safe_http_url(url: str) -> bool:
-    """Returns True only for well-formed `http` or `https` URLs with a hostname."""
-    if not isinstance(url, str) or not url.strip():
-        return False
-    parsed = urllib.parse.urlparse(url.strip())
-    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
-
-
-def is_grounded_deep_url(url: str) -> bool:
-    """Checks that a citation URL is `http`/`https` and not a bare homepage/search stub."""
-    if not is_safe_http_url(url):
-        return False
-    parsed = urllib.parse.urlparse(url.strip())
-    hostname = parsed.hostname or ""
-    path = (parsed.path or "").strip("/")
-    if not path:
-        return False
-    if _host_matches_domain(hostname, "google.com") and path.startswith("search"):
-        return False
-    return True
-
-
-def is_exact_video_url(url: str) -> bool:
-    """Checks that a video URL belongs to a known video host and targets a specific video."""
-    if not is_safe_http_url(url):
-        return False
-    parsed = urllib.parse.urlparse(url.strip())
-    hostname = parsed.hostname or ""
-    if not any(_host_matches_domain(hostname, d) for d in ALLOWED_VIDEO_DOMAINS):
-        return False
-    path = parsed.path or ""
-    if _host_matches_domain(hostname, "youtube.com"):
-        if path == "/watch":
-            return bool(urllib.parse.parse_qs(parsed.query).get("v"))
-        return path.startswith(("/shorts/", "/embed/")) and len(path.split("/")) >= 3
-    if _host_matches_domain(hostname, "youtu.be"):
-        return bool(path.strip("/"))
-    return bool(path.strip("/"))
-
-
-# ---------------------------------------------------------------------------
-# Per-turn A2UI v1.0 A2A capability negotiation (no shared /tmp files)
+# Per-turn A2UI v1.0 A2A capability negotiation via `a2ui.a2a` & `a2ui.utils`
 # ---------------------------------------------------------------------------
 
 
 @dataclasses.dataclass(frozen=True)
 class TurnA2uiCapabilities:
-    """Per-turn renderer capability state extracted from A2A message metadata."""
+    """Per-turn renderer capability state resolved with official SDK helpers."""
 
     can_emit_a2ui: bool
     supported_catalog_ids: tuple[str, ...]
     renderer_data_model: Mapping[str, Any]
+    raw_capabilities: Optional[Mapping[str, Any]] = None
     reason: str = ""
 
 
 def negotiate_a2ui_capabilities(
-    message_metadata: Optional[Mapping[str, Any]],
-    *,
-    required_catalog_id: str = COMPOSITE_CATALOG_ID,
+    source: Optional[Mapping[str, Any] | a2a_types.Message],
 ) -> TurnA2uiCapabilities:
-    """Reads per-turn `a2uiRendererCapabilities` / `a2uiRendererDataModel` metadata.
+    """Resolves per-turn v1.0 capabilities from an A2A `Message` or metadata dict.
 
-    Per the A2UI v1.0 A2A extension specification, agents MUST NOT emit
-    `application/a2ui+json` when `a2uiRendererCapabilities` is absent for the turn.
+    Delegates strictly to `a2ui.a2a.renderer_capabilities_from_message` /
+    `a2ui.utils.read_renderer_capabilities` and `a2ui.utils.resolve_catalogs`.
+    Returns `can_emit_a2ui=False` whenever `"1.0"` capabilities or the composite
+    catalog are absent for the turn.
     """
-    if not isinstance(message_metadata, Mapping):
+    metadata: Mapping[str, Any] = {}
+    raw_caps: Optional[dict[str, Any]] = None
+    if isinstance(source, a2a_types.Message):
+        metadata = source.metadata or {}
+        raw_caps = renderer_capabilities_from_message(
+            source, version=A2UI_PROTOCOL_VERSION
+        )
+    elif isinstance(source, Mapping):
+        metadata = source
+        raw_caps = read_renderer_capabilities(source, version=A2UI_PROTOCOL_VERSION)
+    else:
         return TurnA2uiCapabilities(
             can_emit_a2ui=False,
             supported_catalog_ids=(),
             renderer_data_model={},
-            reason="Missing per-turn message metadata.",
+            reason="Missing per-turn A2A message or metadata.",
         )
 
-    raw_caps = message_metadata.get("a2uiRendererCapabilities")
-    if not isinstance(raw_caps, Mapping):
-        return TurnA2uiCapabilities(
-            can_emit_a2ui=False,
-            supported_catalog_ids=(),
-            renderer_data_model={},
-            reason="a2uiRendererCapabilities absent for this turn.",
-        )
-
-    raw_data_model = message_metadata.get("a2uiRendererDataModel")
+    raw_data_model = metadata.get("a2uiRendererDataModel")
     data_model: Mapping[str, Any] = (
         raw_data_model if isinstance(raw_data_model, Mapping) else {}
     )
 
-    v1_caps = raw_caps.get(A2UI_PROTOCOL_VERSION)
-    if not isinstance(v1_caps, Mapping):
+    if not raw_caps:
         return TurnA2uiCapabilities(
             can_emit_a2ui=False,
             supported_catalog_ids=(),
@@ -188,106 +152,188 @@ def negotiate_a2ui_capabilities(
             ),
         )
 
-    catalog_list = v1_caps.get("supportedCatalogIds", [])
-    if not isinstance(catalog_list, list):
-        catalog_list = []
-    supported = tuple(cid for cid in catalog_list if isinstance(cid, str) and cid)
+    v1_entry = raw_caps.get(A2UI_PROTOCOL_VERSION, {})
+    advertised = tuple(
+        cid
+        for cid in (
+            v1_entry.get("supportedCatalogIds", [])
+            if isinstance(v1_entry, Mapping)
+            else []
+        )
+        if isinstance(cid, str) and cid
+    )
 
-    if required_catalog_id and required_catalog_id not in supported:
+    try:
+        resolved = resolve_catalogs(
+            [a2ui_macros.get_base_catalog_config()],
+            raw_caps,
+            accepts_inline_catalogs=False,
+        )
+    except (A2uiCatalogError, ValueError) as err:
         return TurnA2uiCapabilities(
             can_emit_a2ui=False,
-            supported_catalog_ids=supported,
+            supported_catalog_ids=advertised,
             renderer_data_model=data_model,
-            reason=(
-                f"Required catalog '{required_catalog_id}' not advertised by renderer."
-            ),
+            raw_capabilities=raw_caps,
+            reason=str(err),
+        )
+
+    if not resolved:
+        return TurnA2uiCapabilities(
+            can_emit_a2ui=False,
+            supported_catalog_ids=advertised,
+            renderer_data_model=data_model,
+            raw_capabilities=raw_caps,
+            reason=f"Required catalog '{COMPOSITE_CATALOG_ID}' not supported.",
         )
 
     return TurnA2uiCapabilities(
         can_emit_a2ui=True,
-        supported_catalog_ids=supported,
+        supported_catalog_ids=advertised,
         renderer_data_model=data_model,
+        raw_capabilities=raw_caps,
     )
 
 
 # ---------------------------------------------------------------------------
-# Strict A2UI v1.0 payload validation (official SDK + JSON Schema, fail-loud)
+# Official `A2uiRequestProcessor` + `ExpressFormatFactory`
 # ---------------------------------------------------------------------------
 
 
-@functools.lru_cache(maxsize=1)
-def _get_envelope_validator() -> SchemaValidator:
-    """Builds a Draft 2020-12 validator with Unicode `\\p{...}` regex support."""
-    envelope_schema = get_agent_to_renderer_schema_map(A2UI_PROTOCOL_VERSION)
-    common_schema = get_common_types_schema_map(A2UI_PROTOCOL_VERSION)
-    catalog_raw = json.loads(a2ui_macros.CATALOG_PATH.read_text(encoding="utf-8"))
-
-    common_resource = referencing.Resource.from_contents(
-        common_schema, default_specification=referencing.jsonschema.DRAFT202012
+def create_request_processor(
+    *,
+    surface_id: str = "main",
+    state: Optional[RendererState] = None,
+    use_macros: bool = True,
+) -> A2uiRequestProcessor:
+    """Creates an `A2uiRequestProcessor` configured with `ExpressFormatFactory`."""
+    catalog = (
+        a2ui_macros.get_inference_catalog()
+        if use_macros
+        else a2ui_macros.load_base_catalog()
     )
-    catalog_resource = referencing.Resource.from_contents(
-        catalog_raw, default_specification=referencing.jsonschema.DRAFT202012
+    return A2uiRequestProcessor(
+        [catalog],
+        format_factory=ExpressFormatFactory(
+            surface_id=surface_id,
+            allowed_messages=list(ALLOWED_EXPRESS_MESSAGES),
+            version=A2UI_PROTOCOL_VERSION,
+        ),
+        state=state,
     )
-    resources = [
-        (
-            envelope_schema.get(
-                "$id", "https://a2ui.org/specification/v1_0/agent_to_renderer.json"
+
+
+def configure_session_a2ui_processor(
+    processors: A2uiProcessorStore,
+    session_id: str,
+    source: Optional[Mapping[str, Any] | a2a_types.Message],
+    *,
+    surface_id: str = "main",
+    state: Optional[RendererState] = None,
+) -> TurnA2uiCapabilities:
+    """Populates or clears `A2uiProcessorStore` strictly for the current turn."""
+    caps = negotiate_a2ui_capabilities(source)
+    if caps.can_emit_a2ui:
+        processors.set(
+            session_id,
+            create_request_processor(
+                surface_id=surface_id, state=state, use_macros=True
             ),
-            referencing.Resource.from_contents(
-                envelope_schema,
-                default_specification=referencing.jsonschema.DRAFT202012,
-            ),
-        ),
-        ("common_types.json", common_resource),
-        (
-            common_schema.get(
-                "$id", "https://a2ui.org/specification/v1_0/common_types.json"
-            ),
-            common_resource,
-        ),
-        (
-            "https://www.gstatic.com/vertexaisearch/a2ui/v1_0/common_types.json",
-            common_resource,
-        ),
-        ("catalog.json", catalog_resource),
-        ("https://a2ui.org/specification/v1_0/catalog.json", catalog_resource),
-        (COMPOSITE_CATALOG_ID, catalog_resource),
-    ]
-    registry = referencing.Registry().with_resources(resources)
-    return SchemaValidator(envelope_schema, registry=registry)
+        )
+    else:
+        processors.set(session_id, None)
+    return caps
+
+
+def decompile_to_express(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    surface_id: str = "main",
+    use_macros: bool = True,
+) -> str:
+    """Decompiles A2UI v1.0 wire or macro messages into Express DSL notation."""
+    processor = create_request_processor(surface_id=surface_id, use_macros=use_macros)
+    models: list[AgentToRendererMessage] = to_message_models(list(messages))
+    return processor.parser.decompile(models)
+
+
+# ---------------------------------------------------------------------------
+# Strict v1.0 transport validation via `validate_payload` / `RendererState`
+# ---------------------------------------------------------------------------
+
+
+_COMMON_COMPONENT_KEYS = frozenset({
+    "id",
+    "component",
+    "weight",
+    "style",
+    "@catalogId",
+    "@accessibility",
+    "@metadata",
+})
 
 
 @functools.lru_cache(maxsize=1)
-def _get_component_validator() -> PayloadValidator:
-    """Returns the official `PayloadValidator` with `STRICT_VALIDATION`."""
-    return PayloadValidator(a2ui_macros.load_base_catalog(), config=STRICT_VALIDATION)
+def _allowed_component_props() -> dict[str, frozenset[str]]:
+    """Builds exact allowed property keys per catalog component for strict checks."""
+    raw = json.loads(a2ui_macros.CATALOG_PATH.read_text(encoding="utf-8"))
+    defs = raw.get("$defs", {})
+
+    def _collect(node: Any) -> set[str]:
+        if not isinstance(node, Mapping):
+            return set()
+        keys = set(node.get("properties", {}).keys())
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            keys.update(_collect(defs.get(ref.split("/", 2)[2])))
+        for sub in node.get("allOf", ()):
+            keys.update(_collect(sub))
+        return keys
+
+    return {
+        name: frozenset(_collect(spec) | _COMMON_COMPONENT_KEYS)
+        for name, spec in raw.get("components", {}).items()
+    }
+
+
+def _check_unknown_component_props(components: Sequence[Any], msg_index: int) -> None:
+    allowed_map = _allowed_component_props()
+    for comp in components:
+        if not isinstance(comp, Mapping):
+            continue
+        comp_type = comp.get("component")
+        if isinstance(comp_type, str) and comp_type in allowed_map:
+            unknown = sorted(set(comp.keys()) - allowed_map[comp_type])
+            if unknown:
+                raise A2uiValidationError(
+                    f"Message {msg_index}: component '{comp_type}'"
+                    f" (id={comp.get('id')!r}) has unknown properties: {unknown}."
+                )
 
 
 def validate_a2ui_payload(
     messages: Sequence[Mapping[str, Any]],
     *,
     active_surface_ids: Optional[set[str]] = None,
-    check_topology: bool = True,
+    state: Optional[RendererState] = None,
 ) -> list[dict[str, Any]]:
-    """Strictly validates outbound A2UI v1.0 `agent_to_renderer` messages.
+    """Strictly validates outbound A2UI v1.0 transport messages via the official SDK.
 
-    Raises `A2uiValidationError` on any envelope, schema, component, duplicate-ID,
-    duplicate-surface, or topology violation (no silent fallback).
+    Supports both full-surface turns and incremental non-root `updateComponents`
+    / `updateDataModel` follow-ups on `active_surface_ids` (using
+    `a2ui.utils.validate_payload(..., surface_catalog_ids=...)` or a stateful
+    per-session `RendererState`).
     """
     if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
         raise A2uiValidationError("A2UI payload must be a list of message dicts.")
     if not messages:
         raise A2uiValidationError("A2UI payload must contain at least one message.")
 
-    envelope_validator = _get_envelope_validator()
-    component_validator = _get_component_validator()
-    base_catalog = a2ui_macros.load_base_catalog()
-    renderer_state = RendererState([base_catalog])
-
     known_surfaces = set(active_surface_ids or set())
-    seedable_surfaces = set(known_surfaces)
-    validated_messages: list[dict[str, Any]] = []
+    if state is not None:
+        known_surfaces.update(state.surface_ids)
 
+    normalized: list[dict[str, Any]] = []
     for idx, raw_msg in enumerate(messages):
         if not isinstance(raw_msg, Mapping):
             raise A2uiValidationError(f"Message {idx} must be a JSON object.")
@@ -297,7 +343,6 @@ def validate_a2ui_payload(
                 f"Message {idx} must declare version='{A2UI_PROTOCOL_VERSION}', "
                 f"got {msg.get('version')!r}."
             )
-
         body_keys = set(msg.keys()) - {"version"}
         if len(body_keys) != 1:
             raise A2uiValidationError(
@@ -310,197 +355,114 @@ def validate_a2ui_payload(
                 f"Message {idx} uses disallowed or renderer-only envelope "
                 f"'{envelope_key}'."
             )
-
-        schema_errors = list(envelope_validator.iter_errors(msg))
-        if schema_errors:
-            first = schema_errors[0]
-            loc = ".".join(str(p) for p in first.absolute_path) or "<root>"
-            raise A2uiValidationError(
-                f"Message {idx} failed A2UI v1.0 schema at '{loc}': {first.message}"
-            )
-
         if envelope_key == "createSurface":
-            surface_id = msg["createSurface"]["surfaceId"]
-            if surface_id in known_surfaces:
+            body = msg["createSurface"]
+            sid = body.get("surfaceId") if isinstance(body, Mapping) else None
+            if isinstance(sid, str) and sid in known_surfaces:
                 raise A2uiValidationError(
-                    f"Message {idx}: surfaceId '{surface_id}' is already active; "
-                    "emit deleteSurface first or update in place with updateComponents."
+                    f"Message {idx}: surfaceId '{sid}' is already active; emit"
+                    " deleteSurface first or update in place with updateComponents."
                 )
-            known_surfaces.add(surface_id)
-            inline_comps = msg["createSurface"].get("components")
-            if isinstance(inline_comps, list):
-                _validate_component_list(inline_comps, component_validator, idx)
-
-        elif envelope_key == "deleteSurface":
-            surface_id = msg["deleteSurface"]["surfaceId"]
-            known_surfaces.discard(surface_id)
-            seedable_surfaces.discard(surface_id)
-
+            if isinstance(sid, str):
+                known_surfaces.add(sid)
+            if isinstance(body, Mapping) and isinstance(body.get("components"), list):
+                _check_unknown_component_props(body["components"], idx)
         elif envelope_key == "updateComponents":
-            comps = msg["updateComponents"]["components"]
-            _validate_component_list(comps, component_validator, idx)
+            body = msg["updateComponents"]
+            if isinstance(body, Mapping) and isinstance(body.get("components"), list):
+                _check_unknown_component_props(body["components"], idx)
+        elif envelope_key == "deleteSurface":
+            body = msg["deleteSurface"]
+            sid = body.get("surfaceId") if isinstance(body, Mapping) else None
+            if isinstance(sid, str):
+                known_surfaces.discard(sid)
+        normalized.append(msg)
 
-        if check_topology:
-            _apply_to_renderer_state(renderer_state, msg, seedable_surfaces)
-
-        validated_messages.append(msg)
-
-    if check_topology and renderer_state.surface_ids:
-        renderer_state.check_topology(renderer_state.surface_ids)
-
-    return validated_messages
-
-
-def _validate_component_list(
-    components: Sequence[Mapping[str, Any]],
-    validator: PayloadValidator,
-    msg_index: int,
-) -> None:
-    seen_ids: set[str] = set()
-    for comp in components:
-        comp_id = comp.get("id")
-        if not isinstance(comp_id, str) or not comp_id.strip():
-            raise A2uiValidationError(
-                f"Message {msg_index}: component is missing non-empty string 'id'."
-            )
-        if comp_id in seen_ids:
-            raise A2uiValidationError(
-                f"Message {msg_index}: duplicate component id '{comp_id}'."
-            )
-        seen_ids.add(comp_id)
-        validator.validate_component(dict(comp))
+    base_catalog = a2ui_macros.load_base_catalog()
+    if state is not None:
+        with state.transaction():
+            touched = state.apply(normalized)
+            state.check_topology(touched)
+    else:
+        surface_catalogs = (
+            {sid: COMPOSITE_CATALOG_ID for sid in active_surface_ids}
+            if active_surface_ids
+            else None
+        )
+        validate_payload(
+            [base_catalog],
+            normalized,
+            surface_catalog_ids=surface_catalogs,
+        )
+    return normalized
 
 
-def _apply_to_renderer_state(
-    renderer_state: RendererState,
-    msg: Mapping[str, Any],
-    seedable_surfaces: Optional[set[str]],
-) -> None:
-    """Applies a message to `RendererState`, seeding pre-existing surfaces on follow-ups."""
-    for key in ("updateComponents", "updateDataModel", "callRendererFunction"):
-        body = msg.get(key)
-        if isinstance(body, Mapping):
-            sid = body.get("surfaceId")
-            if (
-                isinstance(sid, str)
-                and seedable_surfaces
-                and sid in seedable_surfaces
-                and sid not in renderer_state.surface_ids
-            ):
-                renderer_state.apply({
-                    "version": A2UI_PROTOCOL_VERSION,
-                    "createSurface": {
-                        "surfaceId": sid,
-                        "catalogId": COMPOSITE_CATALOG_ID,
-                    },
-                })
-                seedable_surfaces.discard(sid)
-            break
-    renderer_state.apply(dict(msg))
-
-
-def _count_components(messages: Sequence[Any]) -> int:
-    """Safely counts components across `createSurface` and `updateComponents`."""
-    total = 0
-    for msg in messages:
-        if not isinstance(msg, Mapping):
-            continue
-        for key in ("createSurface", "updateComponents"):
-            body = msg.get(key)
-            if isinstance(body, Mapping):
-                comps = body.get("components")
-                if isinstance(comps, list):
-                    total += len(comps)
-    return total
+def lower_and_validate_messages(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    active_surface_ids: Optional[set[str]] = None,
+    state: Optional[RendererState] = None,
+) -> list[dict[str, Any]]:
+    """Expands macro messages to v1.0 primitives and validates strictly."""
+    lowered = a2ui_macros.expand_macro_messages(messages)
+    return validate_a2ui_payload(
+        lowered, active_surface_ids=active_surface_ids, state=state
+    )
 
 
 # ---------------------------------------------------------------------------
-# Registered `emit_a2ui` FunctionTool (lowers macros + validates strictly)
+# Macro-lowering A2A event converter & ADK orchestrator (`a2ui-adk` + `a2ui-a2a`)
 # ---------------------------------------------------------------------------
 
 
-def emit_a2ui(
-    messages_json: str,
-    tool_context: Optional[ToolContext] = None,
-) -> dict[str, Any]:
-    """Expands A2UI v1.0 macro messages and strictly validates the lowered payload.
+def lower_a2ui_parts(parts: Sequence[a2a_types.Part]) -> list[a2a_types.Part]:
+    """Lowers macro payloads inside A2UI `DataPart`s to validated v1.0 primitives."""
+    out: list[a2a_types.Part] = []
+    batch: list[a2a_types.Part] = []
 
-    When called inside an ADK turn (`tool_context` provided), enforces per-turn
-    v1.0 capability negotiation using `tool_context.state["a2ui_turn_metadata"]`
-    (failing closed when `a2uiRendererCapabilities["1.0"]` or the composite
-    catalog is absent) and appends validated message lists to
-    `tool_context.state["a2ui_emitted_payloads"]` for the hosting A2A adapter to
-    emit as `DataPart`s (`metadata={"mimeType": "application/a2ui+json"}`).
+    def _flush() -> None:
+        if not batch:
+            return
+        raw_messages = get_a2ui_messages(batch)
+        batch.clear()
+        if not raw_messages:
+            return
+        lowered = a2ui_macros.expand_macro_messages(raw_messages)
+        validate_a2ui_payload(lowered)
+        out.extend(create_a2ui_parts(lowered, version=A2UI_PROTOCOL_VERSION))
 
-    Args:
-        messages_json: JSON array of A2UI v1.0 outbound messages containing macros
-            or composite catalog primitives.
-        tool_context: Optional ADK tool context for capability gating and storing
-            validated payloads per invocation without polluting chat history with
-            unsupported MIME blobs.
-
-    Returns:
-        Dictionary containing status, lowered `messages`, `expanded_component_count`,
-        and `compression_ratio` (or structured `error` on validation failure).
-    """
-    active_surfaces: set[str] = set()
-    if tool_context is not None:
-        turn_metadata = tool_context.state.get(TURN_METADATA_STATE_KEY)
-        caps = negotiate_a2ui_capabilities(turn_metadata)
-        if not caps.can_emit_a2ui:
-            return {
-                "status": "error",
-                "error": f"A2UI emission suppressed for this turn: {caps.reason}",
-            }
-        raw_surfaces = tool_context.state.get("a2ui_active_surfaces", [])
-        if isinstance(raw_surfaces, list):
-            active_surfaces = set(raw_surfaces)
-
-    try:
-        parsed = json.loads(messages_json)
-    except ValueError as err:
-        return {"status": "error", "error": f"Invalid JSON: {err}"}
-
-    if isinstance(parsed, dict):
-        parsed = [parsed]
-    if not isinstance(parsed, list):
-        return {"status": "error", "error": "Expected a JSON array of A2UI messages."}
-
-    input_count = _count_components(parsed)
-
-    try:
-        lowered = a2ui_macros.expand_macro_messages(parsed)
-        validated = validate_a2ui_payload(lowered, active_surface_ids=active_surfaces)
-    except (A2uiValidationError, ValueError, TypeError) as err:
-        return {"status": "error", "error": str(err)}
-
-    expanded_count = _count_components(validated)
-    for msg in validated:
-        if "createSurface" in msg:
-            active_surfaces.add(msg["createSurface"]["surfaceId"])
-        elif "deleteSurface" in msg:
-            active_surfaces.discard(msg["deleteSurface"]["surfaceId"])
-
-    if tool_context is not None:
-        tool_context.state["a2ui_active_surfaces"] = sorted(active_surfaces)
-        emitted = list(tool_context.state.get("a2ui_emitted_payloads", []))
-        emitted.append(validated)
-        tool_context.state["a2ui_emitted_payloads"] = emitted
-
-    ratio = round(expanded_count / max(input_count, 1), 2)
-    return {
-        "status": "ok",
-        "mime_type": A2UI_MIME_TYPE,
-        "input_component_count": input_count,
-        "expanded_component_count": expanded_count,
-        "compression_ratio": ratio,
-        "messages": validated,
-    }
+    for part in parts:
+        if is_a2ui_part(part):
+            batch.append(part)
+        else:
+            _flush()
+            out.append(part)
+    _flush()
+    return out
 
 
-# ---------------------------------------------------------------------------
-# Multi-agent ADK orchestrator (uses `sub_agents` transfer, NOT `AgentTool`)
-# ---------------------------------------------------------------------------
+class MacroLoweringEventConverter(A2uiEventConverter):
+    """`A2uiEventConverter` subclass that lowers macro `DataPart`s to wire primitives."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> list[Any]:
+        events = super().__call__(*args, **kwargs)
+        for event in events:
+            _lower_event_parts(event)
+        return events
+
+
+def _lower_event_parts(event: Any) -> None:
+    """Replaces macro A2UI parts in-place across A2A message/status/artifact events."""
+    msg = getattr(event, "message", None)
+    if msg is not None and getattr(msg, "parts", None):
+        msg.parts = lower_a2ui_parts(msg.parts)
+    status = getattr(event, "status", None)
+    status_msg = getattr(status, "message", None) if status is not None else None
+    if status_msg is not None and getattr(status_msg, "parts", None):
+        status_msg.parts = lower_a2ui_parts(status_msg.parts)
+    artifact = getattr(event, "artifact", None)
+    if artifact is not None and getattr(artifact, "parts", None):
+        artifact.parts = lower_a2ui_parts(artifact.parts)
 
 
 _SPECIALIST_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -526,7 +488,7 @@ _SPECIALIST_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ),
     (
         "AssetReviewer",
-        "Runs 12-point brand, legal, and quality compliance audits and remixes.",
+        "Runs brand, legal, and quality compliance audits and remixes.",
         ("AssetStudioCanvas", "AssetApprovalCard"),
     ),
     (
@@ -539,37 +501,53 @@ _SPECIALIST_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 def create_marketing_orchestrator(
     model: str = DEFAULT_GEMINI_MODEL,
+    *,
+    processor_store: Optional[A2uiProcessorStore] = None,
 ) -> adk_agents.LlmAgent:
-    """Creates the root ADK orchestrator wired via `sub_agents` with registered `emit_a2ui`.
+    """Creates the ADK orchestrator wired via `sub_agents` + `SendA2uiToClientToolset`.
 
     Each specialist receives:
-    1. A registered `FunctionTool(emit_a2ui)` (no unregistered tool names or markdown
-       regex scraping).
-    2. Exact synthesized JSON Schemas for its allowed macros from
-       `a2ui_macros.get_inference_catalog()`.
-    3. Direct ADK `sub_agents` transfer so A2UI payloads flow through session state
-       without `AgentTool` stripping non-text parts.
+    1. Official `SendA2uiToClientToolset` backed by `A2uiProcessorStore` (automatically
+       enabled/disabled per turn without echoing expanded primitives back to the LLM).
+    2. Official `A2uiInstruction` provider (avoids ADK `{state}` brace collisions with
+       Express DSL and `formatString` `${/path}` interpolation).
+    3. Direct ADK `sub_agents` transfer (never `AgentTool`).
     """
-    emit_tool = FunctionTool(emit_a2ui)
+    store = processor_store if processor_store is not None else A2uiProcessorStore()
+    toolset = SendA2uiToClientToolset(
+        a2ui_enabled=store.is_enabled,
+        a2ui_processor=store.get,
+    )
     specialists: list[adk_agents.BaseAgent] = []
 
     for name, role_desc, macro_names in _SPECIALIST_SPECS:
-        schema_snippet = a2ui_macros.format_macro_catalog_prompt_snippet(macro_names)
-        instruction = (
-            f"You are {name}. {role_desc}\n\nRules:\n- Only call `emit_a2ui` when the"
-            " turn includes `a2uiRendererCapabilities`.\n- Pass a JSON array of A2UI"
-            ' v1.0 messages (`version: "1.0"`).\n- Never reuse an active `surfaceId`'
-            " with `createSurface`; use `updateComponents` to edit an existing"
-            " surface, or call `deleteSurface` first.\n- Include a brief plain-text"
-            f" summary after `emit_a2ui` returns `status: ok`.\n\n{schema_snippet}"
+        preferred = ", ".join(macro_names)
+        base_prompt = (
+            f"You are {name}. {role_desc}\n\n"
+            f"Preferred macros for your domain: {preferred}.\n"
+            "Rules:\n"
+            "- Prefer compact 1-node macros in Express DSL over raw primitives.\n"
+            "- Set `sendDataModel: true` and emit initial `updateDataModel` values for"
+            " interactive `@path` controls.\n"
+            "- Never reuse an active `surfaceId` with `createSurface`; update in place"
+            " via `updateComponents` / `updateDataModel`, or delete the surface first."
+        )
+        fallback_prompt = (
+            f"You are {name}. {role_desc} A2UI is disabled for this turn; reply in"
+            " concise plain text without emitting UI payloads."
         )
         specialists.append(
             adk_agents.LlmAgent(
                 name=name,
                 model=model,
                 description=role_desc,
-                instruction=instruction,
-                tools=[emit_tool],
+                instruction=A2uiInstruction(
+                    base_prompt,
+                    a2ui_processor=store.get,
+                    a2ui_enabled=store.is_enabled,
+                    fallback_instruction=fallback_prompt,
+                ),
+                tools=[toolset],
             )
         )
 
@@ -582,16 +560,30 @@ def create_marketing_orchestrator(
         ),
         instruction=(
             "You are the Marketing Campaign Studio orchestrator. Transfer each request"
-            " to the most appropriate specialist sub-agent. If"
-            " `a2uiRendererCapabilities` is absent for the turn, respond in concise"
-            " plain text without emitting A2UI."
+            " to the most appropriate specialist sub-agent. When A2UI is not active for"
+            " the turn, respond in concise plain text."
         ),
         sub_agents=specialists,
     )
 
 
+def build_a2a_executor(
+    runner: Runner,
+    processor_store: A2uiProcessorStore,
+) -> A2aAgentExecutor:
+    """Builds an ADK `A2aAgentExecutor` with macro-lowering `A2uiEventConverter`."""
+    return A2aAgentExecutor(
+        runner=runner,
+        config=A2aAgentExecutorConfig(
+            event_converter=MacroLoweringEventConverter(
+                a2ui_processor=processor_store.get
+            )
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
-# Bounded, cost-safe live model helpers (max 1 fallback on 404 only; no Veo retry)
+# Live Gemini helper using Express DSL + async `client.aio` + bounded timeout
 # ---------------------------------------------------------------------------
 
 
@@ -608,27 +600,37 @@ async def generate_macro_with_gemini(
     prompt: str,
     target_macro: str,
     *,
+    surface_id: str = "main",
     model: str = DEFAULT_GEMINI_MODEL,
     fallback_model: Optional[str] = FALLBACK_GEMINI_MODEL,
     timeout_sec: float = 25.0,
     client_factory: Optional[Callable[[], Any]] = None,
 ) -> tuple[dict[str, Any], str]:
-    """Generates one A2UI v1.0 macro component JSON via `google.genai`.
+    """Generates A2UI v1.0 macro messages via Gemini using the Express DSL format.
 
-    Caps fallback to at most 1 secondary model and ONLY on `404` / model-unavailable
-    errors so timeouts or quota exhaustion never trigger cascading paid retries.
+    Uses `A2uiRequestProcessor` + `ExpressFormatFactory` (no `response_mime_type`
+    JSON mode) and the async GenAI client (`client.aio`) with an explicit HTTP
+    timeout so timed-out requests cancel cleanly without hanging shutdown.
+    Fallback is capped at 1 secondary model and ONLY on HTTP `404`.
     """
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if client_factory is None and not api_key:
         raise RuntimeError("GEMINI_API_KEY is not set.")
 
-    client = client_factory() if client_factory else genai.Client(api_key=api_key)
-    schema_snippet = a2ui_macros.format_macro_catalog_prompt_snippet([target_macro])
+    client = (
+        client_factory()
+        if client_factory
+        else genai.Client(
+            api_key=api_key,
+            http_options=genai_types.HttpOptions(timeout=int(timeout_sec * 1000)),
+        )
+    )
+    processor = create_request_processor(surface_id=surface_id, use_macros=True)
     system_instruction = (
-        "Output ONLY a strict JSON object with keys `reply` (1-2 sentence summary) "
-        f"and `component` (one valid `{target_macro}` macro object with `id:"
-        ' "root"`).\n\n'
-        f"{schema_snippet}"
+        "Provide a concise 1-2 sentence reply followed by an A2UI v1.0 Express block"
+        f" that emits a `{target_macro}` macro with `id: root` on surface"
+        f" `{surface_id}` (with `sendDataModel: true` and initial data model values"
+        f" for interactive `@path` controls).\n\n{processor.prompt_snippet}"
     )
 
     candidates = [model]
@@ -639,26 +641,36 @@ async def generate_macro_with_gemini(
     for idx, candidate in enumerate(candidates):
         try:
             response = await asyncio.wait_for(
-                asyncio.to_thread(
-                    client.models.generate_content,
+                client.aio.models.generate_content(
                     model=candidate,
                     contents=prompt,
                     config=genai_types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         temperature=0.4,
-                        response_mime_type="application/json",
                     ),
                 ),
                 timeout=timeout_sec,
             )
-            parsed = json.loads(getattr(response, "text", "") or "{}")
-            if not isinstance(parsed, dict) or not isinstance(
-                parsed.get("component"), dict
-            ):
-                raise ValueError(
-                    "Model response missing JSON object field 'component'."
+            raw_text = getattr(response, "text", "") or ""
+            parts = processor.parse_response(raw_text)
+            text_chunks = [
+                part.text.strip()
+                for part in parts
+                if isinstance(part, TextPart) and part.text.strip()
+            ]
+            a2ui_models = [
+                msg for part in parts if isinstance(part, A2uiPart) for msg in part.a2ui
+            ]
+            if not a2ui_models:
+                raise A2uiValidationError(
+                    "Model response contained no valid A2UI v1.0 Express block."
                 )
-            return parsed, candidate
+            macro_messages = to_message_dicts(a2ui_models)
+            return {
+                "reply": " ".join(text_chunks),
+                "express_dsl": raw_text,
+                "macro_messages": macro_messages,
+            }, candidate
         except Exception as err:
             last_error = err
             if idx == 0 and len(candidates) > 1 and _is_model_unavailable_error(err):
@@ -669,39 +681,8 @@ async def generate_macro_with_gemini(
     raise last_error
 
 
-async def generate_video_with_veo(
-    prompt: str,
-    *,
-    model: str = DEFAULT_VEO_MODEL,
-    timeout_sec: float = 90.0,
-    poll_interval_sec: float = 5.0,
-    client_factory: Optional[Callable[[], Any]] = None,
-) -> Any:
-    """Submits a single Veo job and NEVER starts a second job on timeout."""
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if client_factory is None and not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not set.")
-
-    client = client_factory() if client_factory else genai.Client(api_key=api_key)
-    operation = await asyncio.to_thread(
-        client.models.generate_videos,
-        model=model,
-        prompt=prompt,
-    )
-    deadline = time.monotonic() + timeout_sec
-    while not getattr(operation, "done", False):
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Veo job on '{model}' timed out after {timeout_sec:.0f}s; "
-                "not retrying to avoid spawning duplicate billable video jobs."
-            )
-        await asyncio.sleep(poll_interval_sec)
-        operation = await asyncio.to_thread(client.operations.get, operation)
-    return operation
-
-
 # ---------------------------------------------------------------------------
-# Agent card & Vertex AI Agent Engine deployment spec (`supportedCatalogIds`)
+# A2A AgentCard & dry-run spec (`get_a2ui_agent_extension`)
 # ---------------------------------------------------------------------------
 
 
@@ -716,106 +697,85 @@ def build_agent_card(
     description: Optional[str] = None,
     url: str = "http://127.0.0.1:8895",
 ) -> dict[str, Any]:
-    """Builds the A2A AgentCard dictionary advertising A2UI v1.0 `supportedCatalogIds`.
-
-    Returns a spec-compliant dictionary directly without importing optional
-    Vertex AI / `a2a-sdk` template classes so `--dry_run` works offline.
-    """
+    """Builds the A2A `AgentCard` dict using `a2ui.a2a.get_a2ui_agent_extension`."""
     cfg = load_agent_card_config()
-    extensions = cfg.get("capabilities", {}).get("extensions", [])
-    card_dict: dict[str, Any] = {
-        "name": name or cfg["name"],
-        "description": description or cfg["description"],
-        "version": cfg.get("version", "1.0.0"),
-        "url": url,
-        "capabilities": {
-            "streaming": True,
-            "extensions": (
-                extensions
-                or [{
-                    "uri": A2UI_V1_EXTENSION_URI,
-                    "description": "A2UI v1.0 declarative UI wire protocol",
-                    "params": {
-                        "supportedCatalogIds": [COMPOSITE_CATALOG_ID],
-                        "acceptsInlineCatalogs": False,
-                    },
-                }]
-            ),
-        },
-        "defaultInputModes": cfg.get("default_input_modes", ["text/plain"]),
-        "defaultOutputModes": cfg.get(
+    extension = get_a2ui_agent_extension(
+        version=A2UI_PROTOCOL_VERSION,
+        accepts_inline_catalogs=False,
+        supported_catalog_ids=[COMPOSITE_CATALOG_ID],
+    )
+    ext_dict = extension.model_dump(by_alias=True, exclude_none=True)
+    ext_params = dict(ext_dict.get("params") or {})
+    ext_params.setdefault("acceptsInlineCatalogs", False)
+    ext_dict["params"] = ext_params
+
+    card = a2a_types.AgentCard(
+        name=name or cfg["name"],
+        description=description or cfg["description"],
+        version=cfg.get("version", "1.0.0"),
+        url=url,
+        capabilities=a2a_types.AgentCapabilities(
+            streaming=True,
+            extensions=[a2a_types.AgentExtension.model_validate(ext_dict)],
+        ),
+        defaultInputModes=cfg.get("default_input_modes", ["text/plain"]),
+        defaultOutputModes=cfg.get(
             "default_output_modes", ["text/plain", A2UI_MIME_TYPE]
         ),
-        "skills": [{
-            "id": "campaign-studio-a2ui",
-            "name": "Campaign Studio & Asset Studio (A2UI v1.0 Macros)",
-            "description": (
-                "Trend discovery, personas, campaign briefs, multi-ratio ad "
-                "assets with compliance review, and MMM optimization."
-            ),
-            "tags": ["marketing", "a2ui", "v1.0", "macros"],
-        }],
-    }
-    return card_dict
+        skills=[
+            a2a_types.AgentSkill(
+                id="campaign-studio-a2ui",
+                name="Campaign Studio & Asset Studio (A2UI v1.0 Macros)",
+                description=(
+                    "Trend discovery, personas, campaign briefs, multi-ratio ad "
+                    "assets with compliance review, and MMM optimization."
+                ),
+                tags=["marketing", "a2ui", "v1.0", "macros", "express"],
+            )
+        ],
+    )
+    return card.model_dump(by_alias=True, exclude_none=True)
 
 
 def build_deployment_spec(
     *,
-    project: str = "",
-    location: str = "us-central1",
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> dict[str, Any]:
-    """Builds a dry-run deployment spec without requiring optional Vertex packages."""
-    orchestrator = create_marketing_orchestrator(model=model)
-    vertex_available = False
-    vertex_note = "Install optional extra `uv sync --extra deploy` for Vertex deploy."
-    try:
-        from vertexai.preview.reasoning_engines.templates import a2a as _  # noqa: F401
-
-        vertex_available = True
-        vertex_note = "Vertex AI A2A template ready."
-    except ImportError as err:
-        vertex_note = f"Optional Vertex AI A2A template unavailable ({err})."
-
+    """Builds a validated offline dry-run spec for the ADK/A2A orchestrator."""
+    store = A2uiProcessorStore()
+    orchestrator = create_marketing_orchestrator(model=model, processor_store=store)
     return {
         "agent_name": orchestrator.name,
         "sub_agents": [sub.name for sub in orchestrator.sub_agents],
         "model": model,
         "protocol_version": A2UI_PROTOCOL_VERSION,
+        "inference_format": "express",
         "catalog_id": COMPOSITE_CATALOG_ID,
         "catalog_bundled_path": str(a2ui_macros.CATALOG_PATH.name),
         "registered_macros": sorted(a2ui_macros.MACRO_NAMES),
-        "project": project or os.environ.get("GOOGLE_CLOUD_PROJECT", ""),
-        "location": location,
-        "vertex_a2a_ready": vertex_available,
-        "vertex_note": vertex_note,
         "agent_card": build_agent_card(),
     }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Inspect or dry-run the Campaign Studio A2UI v1.0 ADK agent."
+        description="Inspect or dry-run the Campaign Studio A2UI v1.0 ADK/A2A agent."
     )
     parser.add_argument(
         "--dry_run",
         action="store_true",
-        help="Print the validated deployment spec and exit.",
+        help="Print the validated AgentCard & orchestrator spec and exit.",
     )
-    parser.add_argument("--project", default="", help="Google Cloud project ID")
-    parser.add_argument("--location", default="us-central1", help="Vertex AI region")
     parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL, help="Gemini model ID")
     args = parser.parse_args(argv)
 
-    spec = build_deployment_spec(
-        project=args.project, location=args.location, model=args.model
-    )
+    spec = build_deployment_spec(model=args.model)
     if args.dry_run:
         print(json.dumps(spec, indent=2))
         return
     print(
-        "Use --dry_run to inspect the deployment spec, or deploy via the optional "
-        "Vertex AI `[deploy]` extra described in README.md."
+        "Use --dry_run to inspect the validated AgentCard & ADK orchestrator spec, "
+        "or run `uv run python interactive_demo.py` to launch the local preview."
     )
 
 
