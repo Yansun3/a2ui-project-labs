@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import http.server
 import json
 import os
@@ -513,6 +513,29 @@ class SurfaceSessionTracker:
             used.add(chosen_id)
             return chosen_id, messages, validated
 
+    def begin_live_turn(
+        self,
+        session_id: str,
+        previous_id: Optional[str],
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Allocates a fresh surfaceId and deletes the prior active surface if needed."""
+        with self._lock:
+            state = self._states.get(session_id)
+            if state is None:
+                state = RendererState([a2ui_macros.load_base_catalog()])
+                self._states[session_id] = state
+            used = self._used_ids.setdefault(session_id, set())
+            active = set(state.surface_ids)
+            prelude = (
+                [{
+                    "version": a2ui_macros.A2UI_PROTOCOL_VERSION,
+                    "deleteSurface": {"surfaceId": previous_id},
+                }]
+                if previous_id and previous_id in active
+                else []
+            )
+            return self._allocate_id(used | active), prelude
+
     def apply_raw_macro_messages(
         self,
         session_id: str,
@@ -637,6 +660,8 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
         surfaceId: null,
         lastData: null,
         dataModel: {},
+        componentsById: {},
+        boundUpdaters: [],
         actionLog: [],
         tab: "preview"
       };
@@ -675,28 +700,81 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
         while (el.firstChild) el.removeChild(el.firstChild);
       }
 
+      const FORBIDDEN_KEYS = { "__proto__": true, "constructor": true, "prototype": true };
+
+      function decodePointerTokens(path) {
+        if (!path || path === "/") return [];
+        const trimmed = path.startsWith("/") ? path.slice(1) : path;
+        return trimmed.split("/").map(seg => seg.replace(/~1/g, "/").replace(/~0/g, "~"));
+      }
+
+      function getPath(path) {
+        const tokens = decodePointerTokens(path);
+        if (!tokens.length) return state.dataModel;
+        let cur = state.dataModel;
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i];
+          if (FORBIDDEN_KEYS[tok] || !cur || typeof cur !== "object") return undefined;
+          if (!Object.prototype.hasOwnProperty.call(cur, tok)) return undefined;
+          cur = cur[tok];
+        }
+        return cur;
+      }
+
       function setPath(path, val) {
-        if (val === null) {
-          delete state.dataModel[path];
+        const tokens = decodePointerTokens(path);
+        if (!tokens.length) {
+          if (val === null || val === undefined) {
+            state.dataModel = {};
+          } else if (typeof val === "object" && !Array.isArray(val)) {
+            state.dataModel = JSON.parse(JSON.stringify(val));
+          }
+          dataModelBox.textContent = JSON.stringify(state.dataModel, null, 2);
+          return;
+        }
+        for (let i = 0; i < tokens.length; i++) {
+          if (FORBIDDEN_KEYS[tokens[i]]) return;
+        }
+        if (val === null || val === undefined) {
+          let cur = state.dataModel;
+          for (let i = 0; i < tokens.length - 1; i++) {
+            const tok = tokens[i];
+            if (!cur || typeof cur !== "object" || !Object.prototype.hasOwnProperty.call(cur, tok)) {
+              dataModelBox.textContent = JSON.stringify(state.dataModel, null, 2);
+              return;
+            }
+            cur = cur[tok];
+          }
+          if (cur && typeof cur === "object") {
+            delete cur[tokens[tokens.length - 1]];
+          }
         } else {
-          state.dataModel[path] = val;
+          let cur = state.dataModel;
+          for (let i = 0; i < tokens.length - 1; i++) {
+            const tok = tokens[i];
+            if (!cur[tok] || typeof cur[tok] !== "object" || Array.isArray(cur[tok])) {
+              cur[tok] = {};
+            }
+            cur = cur[tok];
+          }
+          cur[tokens[tokens.length - 1]] = val;
         }
         dataModelBox.textContent = JSON.stringify(state.dataModel, null, 2);
+      }
+
+      function updateBoundNodes() {
+        state.boundUpdaters.forEach(fn => fn());
       }
 
       function resolveDynamic(val) {
         if (val && typeof val === "object" && !Array.isArray(val)) {
           if (typeof val["@path"] === "string") {
-            return Object.prototype.hasOwnProperty.call(state.dataModel, val["@path"])
-              ? state.dataModel[val["@path"]]
-              : "";
+            return getPath(val["@path"]);
           }
           if (val["@call"] === "formatString" && val.args && typeof val.args.value === "string") {
             return val.args.value.replace(/\$\{([^}]+)\}/g, (_m, expr) => {
-              const key = expr.trim();
-              return Object.prototype.hasOwnProperty.call(state.dataModel, key)
-                ? String(state.dataModel[key])
-                : "";
+              const resolved = getPath(expr.trim());
+              return resolved === undefined || resolved === null ? "" : String(resolved);
             });
           }
         }
@@ -704,20 +782,42 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
       }
 
       function emitAction(sourceId, actionObj) {
-        if (!actionObj || !actionObj.event) return;
+        if (!actionObj) return;
+        if (actionObj.functionCall && actionObj.functionCall["@call"] === "openUrl") {
+          const rawUrl = actionObj.functionCall.args ? resolveDynamic(actionObj.functionCall.args.url) : "";
+          const safe = safeHttpUrl(rawUrl);
+          if (safe) {
+            window.open(safe, "_blank", "noopener,noreferrer");
+          }
+          state.actionLog.unshift({
+            clientFunctionCall: {
+              "@call": "openUrl",
+              sourceComponentId: sourceId,
+              url: safe || "(blocked invalid URL)"
+            }
+          });
+          state.actionLog = state.actionLog.slice(0, 5);
+          actionLogBox.textContent = JSON.stringify(state.actionLog, null, 2);
+          return;
+        }
+        if (!actionObj.event) return;
         const resolvedCtx = {};
         const rawCtx = actionObj.event.context || {};
         Object.keys(rawCtx).forEach(k => {
           resolvedCtx[k] = resolveDynamic(rawCtx[k]);
         });
+        const actionPayload = {
+          name: actionObj.event.name,
+          surfaceId: state.surfaceId,
+          sourceComponentId: sourceId,
+          context: resolvedCtx
+        };
+        if (actionObj.event.userMessage !== undefined && actionObj.event.userMessage !== null) {
+          actionPayload.userMessage = String(resolveDynamic(actionObj.event.userMessage) ?? "");
+        }
         const envelope = {
           version: "1.0",
-          action: {
-            name: actionObj.event.name,
-            surfaceId: state.surfaceId,
-            sourceComponentId: sourceId,
-            context: resolvedCtx
-          }
+          action: actionPayload
         };
         state.actionLog.unshift(envelope);
         state.actionLog = state.actionLog.slice(0, 5);
@@ -743,7 +843,13 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
           } else if (hint === "body2") {
             el.style.fontSize = "13px";
           }
-          el.textContent = String(resolveDynamic(comp.text) ?? "");
+          const syncText = () => {
+            el.textContent = String(resolveDynamic(comp.text) ?? "");
+          };
+          syncText();
+          if (comp.text && typeof comp.text === "object") {
+            state.boundUpdaters.push(syncText);
+          }
           return el;
         }
         if (type === "MaterialDivider") {
@@ -782,9 +888,16 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
           wrap.className = "m-progress";
           const fill = document.createElement("div");
           fill.className = "m-progress-fill";
-          const pct = Math.max(0, Math.min(100, Number(resolveDynamic(comp.value) || 0)));
-          fill.style.width = pct + "%";
-          wrap.title = pct + "%";
+          const syncProgress = () => {
+            const rawPct = resolveDynamic(comp.value);
+            const pct = Math.max(0, Math.min(100, Number(rawPct ?? 0)));
+            fill.style.width = pct + "%";
+            wrap.title = pct + "%";
+          };
+          syncProgress();
+          if (comp.value && typeof comp.value === "object") {
+            state.boundUpdaters.push(syncProgress);
+          }
           wrap.appendChild(fill);
           return wrap;
         }
@@ -797,17 +910,32 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
           input.max = String(resolveDynamic(comp.max) ?? 100);
           input.step = String(resolveDynamic(comp.step) ?? 1);
           const boundPath = comp.value && typeof comp.value === "object" ? comp.value["@path"] : null;
-          const currentVal = Number(resolveDynamic(comp.value) || input.min);
+          const rawVal = resolveDynamic(comp.value);
+          const currentVal =
+            rawVal !== undefined && rawVal !== null && rawVal !== ""
+              ? Number(rawVal)
+              : Number(input.min);
           input.value = String(currentVal);
           const readout = document.createElement("span");
           readout.style.fontSize = "12px";
           readout.textContent = String(currentVal);
+          if (boundPath) {
+            state.boundUpdaters.push(() => {
+              const nextRaw = getPath(boundPath);
+              if (nextRaw === undefined || nextRaw === null || nextRaw === "") return;
+              const nextNum = Number(nextRaw);
+              if (document.activeElement !== input && input.value !== String(nextNum)) {
+                input.value = String(nextNum);
+              }
+              readout.textContent = String(nextNum);
+            });
+          }
           input.addEventListener("input", () => {
             const num = Number(input.value);
             readout.textContent = String(num);
             if (boundPath) {
               setPath(boundPath, num);
-              renderView();
+              updateBoundNodes();
             }
           });
           wrap.appendChild(input);
@@ -840,7 +968,10 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
           bar.className = "tabs";
           const boundPath = comp.activeTab && typeof comp.activeTab === "object" ? comp.activeTab["@path"] : null;
           const tabs = comp.tabs || [];
-          const activeIdx = Math.max(0, Math.min(tabs.length - 1, Number(resolveDynamic(comp.activeTab) || 0)));
+          const rawTab = resolveDynamic(comp.activeTab);
+          const activeIdx = tabs.length
+            ? Math.max(0, Math.min(tabs.length - 1, Number(rawTab ?? 0)))
+            : 0;
           tabs.forEach((tab, idx) => {
             const btn = document.createElement("button");
             btn.type = "button";
@@ -915,8 +1046,21 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
           const box = document.createElement("div");
           box.className = "m-img-box";
           const safe = safeHttpUrl(resolveDynamic(comp.url));
+          const altText = String(resolveDynamic(comp.alt) || "");
+          if (safe) {
+            const img = document.createElement("img");
+            img.src = safe;
+            img.alt = altText;
+            img.style.maxWidth = "100%";
+            img.style.maxHeight = "220px";
+            img.style.borderRadius = "6px";
+            img.style.display = "block";
+            img.style.marginBottom = "6px";
+            img.addEventListener("error", () => { img.style.display = "none"; });
+            box.appendChild(img);
+          }
           const label = document.createElement("div");
-          label.textContent = "Image preview placeholder: " + String(resolveDynamic(comp.alt) || "");
+          label.textContent = altText || "Image preview";
           box.appendChild(label);
           if (safe) {
             const link = document.createElement("a");
@@ -930,6 +1074,8 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
         }
         if (type === "VegaChart") {
           const vals = (comp.spec && comp.spec.data && comp.spec.data.values) || [];
+          const outer = document.createElement("div");
+          outer.className = "m-col";
           const chart = document.createElement("div");
           chart.className = "m-chart";
           vals.forEach(pt => {
@@ -945,7 +1091,13 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
             col.appendChild(lbl);
             chart.appendChild(col);
           });
-          return chart;
+          outer.appendChild(chart);
+          const note = document.createElement("div");
+          note.style.fontSize = "11px";
+          note.style.color = "#5f6368";
+          note.textContent = "Approximate bar preview (full Vega-Lite spec in Expanded Wire JSON)";
+          outer.appendChild(note);
+          return outer;
         }
         const fallback = document.createElement("div");
         fallback.className = "tree-item";
@@ -977,21 +1129,20 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
           viewContainer.appendChild(pre);
           return;
         }
-        const byId = {};
-        const comps = [];
+        const turnComps = [];
         (state.lastData.expanded_messages || []).forEach(m => {
           ["createSurface", "updateComponents"].forEach(k => {
             if (m[k] && Array.isArray(m[k].components)) {
               m[k].components.forEach(c => {
-                byId[c.id] = c;
-                comps.push(c);
+                turnComps.push(c);
               });
             }
           });
         });
         if (state.tab === "preview") {
-          if (byId.root) {
-            viewContainer.appendChild(renderComponent("root", byId, 0));
+          state.boundUpdaters = [];
+          if (state.componentsById.root) {
+            viewContainer.appendChild(renderComponent("root", state.componentsById, 0));
           } else {
             const p = document.createElement("div");
             p.textContent = "No root component in this turn.";
@@ -999,6 +1150,7 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
           }
           return;
         }
+        const comps = turnComps.length ? turnComps : Object.values(state.componentsById);
         comps.forEach(comp => {
           const card = document.createElement("div");
           card.className = "tree-item";
@@ -1038,6 +1190,9 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
       async function runTurn() {
         errorBox.textContent = "";
         runBtn.disabled = true;
+        if (liveToggle.checked) {
+          replyBox.textContent = "Generating via live Gemini Express DSL…";
+        }
         try {
           const resp = await fetchWithTimeout("/api/chat", {
             method: "POST",
@@ -1059,9 +1214,35 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
           state.lastData = data;
           state.surfaceId = data.surface_id;
           (data.expanded_messages || []).forEach(m => {
-            if (m.deleteSurface) state.dataModel = {};
-            if (m.updateDataModel && typeof m.updateDataModel.path === "string") {
-              setPath(m.updateDataModel.path, m.updateDataModel.value);
+            if (m.deleteSurface) {
+              state.dataModel = {};
+              state.componentsById = {};
+            }
+            if (m.createSurface) {
+              state.componentsById = {};
+              state.dataModel =
+                m.createSurface.dataModel &&
+                typeof m.createSurface.dataModel === "object" &&
+                !Array.isArray(m.createSurface.dataModel)
+                  ? JSON.parse(JSON.stringify(m.createSurface.dataModel))
+                  : {};
+              if (Array.isArray(m.createSurface.components)) {
+                m.createSurface.components.forEach(c => {
+                  state.componentsById[c.id] = c;
+                });
+              }
+            }
+            if (m.updateComponents && Array.isArray(m.updateComponents.components)) {
+              m.updateComponents.components.forEach(c => {
+                state.componentsById[c.id] = c;
+              });
+            }
+            if (m.updateDataModel) {
+              const dmPath =
+                typeof m.updateDataModel.path === "string"
+                  ? m.updateDataModel.path
+                  : "/";
+              setPath(dmPath, m.updateDataModel.value);
             }
           });
           dataModelBox.textContent = JSON.stringify(state.dataModel, null, 2);
@@ -1127,6 +1308,7 @@ INSPECTOR_HTML = r"""<!DOCTYPE html>
 def create_handler_class(
     *,
     tracker: Optional[SurfaceSessionTracker] = None,
+    client_factory: Optional[Callable[[], Any]] = None,
 ) -> type[http.server.BaseHTTPRequestHandler]:
     """Creates a same-origin HTTP handler for the local macro preview & inspector."""
     session_tracker = tracker or SurfaceSessionTracker()
@@ -1243,7 +1425,9 @@ def create_handler_class(
                 requested_model = (
                     str(raw_model).strip() if raw_model is not None else ""
                 ) or deploy_agent.DEFAULT_GEMINI_MODEL
-                chosen_surface_id = req_surface_id or "surface-live-1"
+                chosen_surface_id, prelude = session_tracker.begin_live_turn(
+                    session_id, req_surface_id
+                )
                 try:
                     live_out, model_used = asyncio.run(
                         deploy_agent.generate_macro_with_gemini(
@@ -1251,9 +1435,10 @@ def create_handler_class(
                             target_macro,
                             surface_id=chosen_surface_id,
                             model=requested_model,
+                            client_factory=client_factory,
                         )
                     )
-                    macro_messages = live_out["macro_messages"]
+                    macro_messages = [*prelude, *live_out["macro_messages"]]
                     validated = session_tracker.apply_raw_macro_messages(
                         session_id, macro_messages
                     )

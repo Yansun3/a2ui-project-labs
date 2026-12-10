@@ -16,9 +16,10 @@ the official Python SDK packages (`a2ui-agent-sdk`, `a2ui-adk[a2a]`, and `a2ui-a
   via `MacroLoweringEventConverter`), `A2aAgentExecutor`, `get_a2ui_agent_extension`,
   `renderer_capabilities_from_message` / `read_renderer_capabilities`, `resolve_catalogs`, and
   `validate_payload` / per-session `RendererState`.
-- **Express DSL inference (`ExpressFormatFactory`)** via `A2uiRequestProcessor` for token-efficient
-  prompting, decompilation, and optional async live Gemini generation (`client.aio` with explicit
-  `HttpOptions(timeout=...)` and max 1 fallback on HTTP `404` only).
+- **Express DSL inference (`ExpressFormatFactory`)** via `A2uiRequestProcessor` with a pruned
+  inference catalog (`ComponentPruningTransformer`, cutting prompt size by ~68% while keeping full
+  unpruned catalog validation) and optional async live Gemini generation (`client.aio` with explicit
+  `HttpOptions(timeout=...)`, clean `aclose()`, and max 1 fallback on HTTP `404` only).
 - **Interactive DOM-safe local preview & inspector (`interactive_demo.py`)** that renders the
   lowered composite catalog primitives (`Visual Preview` tab) with a live client-side data model and
   emitted v1.0 `action` log, alongside `Component List`, `Express DSL`, `1-Node Macro JSON`, and
@@ -29,6 +30,13 @@ the official Python SDK packages (`a2ui-agent-sdk`, `a2ui-adk[a2a]`, and `a2ui-a
 > primitives used by these macros so you can interact with two-way `@path` bindings locally. Full
 > native Angular Material rendering requires a compliant A2UI v1.0 host implementing the composite
 > catalog (such as Gemini Enterprise).
+
+> **Note on A2A serving & live toggle:** `deploy_agent.build_a2a_executor()` wires the
+> `MacroLoweringEventConverter` onto `A2aAgentExecutor` and leaves per-turn `A2uiProcessorStore`
+> population (e.g., subclassing `_prepare_session` with `try_activate_a2ui_extension` and
+> `configure_session_a2ui_processor`) and HTTP serving to the host runtime. In the standalone local
+> preview (`interactive_demo.py`), enabling the opt-in live Gemini checkbox calls Gemini Express DSL
+> directly via `deploy_agent.generate_macro_with_gemini()` rather than routing through ADK.
 
 > **Note on the `v1_0` catalog URI:** `config/agent_card.json` and `a2ui_macros.py` advertise
 > `https://www.gstatic.com/vertexaisearch/a2ui/v1_0/gemini_enterprise_composite_catalog.json` inside

@@ -130,10 +130,10 @@ sharing `budget_path` across the overview KPI tile and MMM slider.
 
 ## 4. Inbound Actions & Validation Self-Healing
 
-- Handle inbound `action` envelopes (`saveTrendToSources`, `selectPlatformFilter`, `playVideo`,
-  `click_trend`, `selectPersona`, `approveBrief`, `approveCreativeAsset`, `generateBrandSafeRemix`,
+- Handle inbound `action` envelopes (`saveTrendToSources`, `selectPlatformFilter`, `click_trend`,
+  `selectPersona`, `approveBrief`, `approveCreativeAsset`, `generateBrandSafeRemix`,
   `copyAllCompliance`, `applyMmmOptimization`) by emitting `updateComponents` / `updateDataModel` on
-  the target `surfaceId`.
+  the target `surfaceId`. External video links use the client-side `openUrl` function call.
 - If validation returns a tool error or the renderer reports
   `{"version": "1.0", "error": {"code": "VALIDATION_FAILED", ...}}`, fix the reported path and retry
   the tool call.

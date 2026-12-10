@@ -41,7 +41,8 @@ from a2ui.adk import (
     A2uiProcessorStore,
     SendA2uiToClientToolset,
 )
-from a2ui.core import A2uiCatalogError, A2uiValidationError
+from a2ui.catalog_transformers import ComponentPruningTransformer
+from a2ui.core import A2uiCatalogError, A2uiValidationError, CatalogApi
 from a2ui.core.schema import AgentToRendererMessage
 from a2ui.inference_formats import ExpressFormatFactory, to_message_models
 from a2ui.parser import A2uiPart, TextPart, to_message_dicts
@@ -120,20 +121,35 @@ def negotiate_a2ui_capabilities(
     """
     metadata: Mapping[str, Any] = {}
     raw_caps: Optional[dict[str, Any]] = None
-    if isinstance(source, a2a_types.Message):
-        metadata = source.metadata or {}
-        raw_caps = renderer_capabilities_from_message(
-            source, version=A2UI_PROTOCOL_VERSION
+    try:
+        if isinstance(source, a2a_types.Message):
+            metadata = source.metadata or {}
+            raw_caps = renderer_capabilities_from_message(
+                source, version=A2UI_PROTOCOL_VERSION
+            )
+        elif isinstance(source, Mapping):
+            metadata = source
+            raw_caps = read_renderer_capabilities(source, version=A2UI_PROTOCOL_VERSION)
+        else:
+            return TurnA2uiCapabilities(
+                can_emit_a2ui=False,
+                supported_catalog_ids=(),
+                renderer_data_model={},
+                reason="Missing per-turn A2A message or metadata.",
+            )
+    except (A2uiCatalogError, ValueError) as err:
+        raw_data_model = (
+            metadata.get("a2uiRendererDataModel")
+            if isinstance(metadata, Mapping)
+            else None
         )
-    elif isinstance(source, Mapping):
-        metadata = source
-        raw_caps = read_renderer_capabilities(source, version=A2UI_PROTOCOL_VERSION)
-    else:
         return TurnA2uiCapabilities(
             can_emit_a2ui=False,
             supported_catalog_ids=(),
-            renderer_data_model={},
-            reason="Missing per-turn A2A message or metadata.",
+            renderer_data_model=(
+                raw_data_model if isinstance(raw_data_model, Mapping) else {}
+            ),
+            reason=str(err),
         )
 
     raw_data_model = metadata.get("a2uiRendererDataModel")
@@ -200,6 +216,29 @@ def negotiate_a2ui_capabilities(
 # ---------------------------------------------------------------------------
 
 
+_ALLOWED_INFERENCE_PRIMITIVES = frozenset({
+    "MaterialText",
+    "MaterialColumn",
+    "MaterialRow",
+    "MaterialCard",
+    "MaterialButton",
+    "MaterialDivider",
+})
+
+
+@functools.lru_cache(maxsize=1)
+def get_pruned_inference_catalog() -> CatalogApi:
+    """Returns the inference catalog pruned to the 10 macros plus core primitives.
+
+    Trims prompt size by ~68% for Express DSL inference while transport lowering
+    still validates against the full unpruned base catalog.
+    """
+    allowed = sorted(set(a2ui_macros.MACRO_NAMES) | _ALLOWED_INFERENCE_PRIMITIVES)
+    return ComponentPruningTransformer(allowed).transform(
+        a2ui_macros.get_inference_catalog()
+    )
+
+
 def create_request_processor(
     *,
     surface_id: str = "main",
@@ -208,7 +247,7 @@ def create_request_processor(
 ) -> A2uiRequestProcessor:
     """Creates an `A2uiRequestProcessor` configured with `ExpressFormatFactory`."""
     catalog = (
-        a2ui_macros.get_inference_catalog()
+        get_pruned_inference_catalog()
         if use_macros
         else a2ui_macros.load_base_catalog()
     )
@@ -275,7 +314,11 @@ _COMMON_COMPONENT_KEYS = frozenset({
 
 @functools.lru_cache(maxsize=1)
 def _allowed_component_props() -> dict[str, frozenset[str]]:
-    """Builds exact allowed property keys per catalog component for strict checks."""
+    """Builds exact allowed property keys per catalog component for strict checks.
+
+    Required because the bundled Gemini Enterprise composite catalog primitives
+    omit `unevaluatedProperties: false`.
+    """
     raw = json.loads(a2ui_macros.CATALOG_PATH.read_text(encoding="utf-8"))
     defs = raw.get("$defs", {})
 
@@ -284,8 +327,11 @@ def _allowed_component_props() -> dict[str, frozenset[str]]:
             return set()
         keys = set(node.get("properties", {}).keys())
         ref = node.get("$ref")
-        if isinstance(ref, str) and ref.startswith("#/$defs/"):
-            keys.update(_collect(defs.get(ref.split("/", 2)[2])))
+        if isinstance(ref, str):
+            if ref.startswith("#/$defs/"):
+                keys.update(_collect(defs.get(ref.split("/", 2)[2])))
+            elif ref.endswith("/Checkable"):
+                keys.add("@checks")
         for sub in node.get("allOf", ()):
             keys.update(_collect(sub))
         return keys
@@ -453,6 +499,8 @@ class MacroLoweringEventConverter(A2uiEventConverter):
 
 def _lower_event_parts(event: Any) -> None:
     """Replaces macro A2UI parts in-place across A2A message/status/artifact events."""
+    if getattr(event, "parts", None):
+        event.parts = lower_a2ui_parts(event.parts)
     msg = getattr(event, "message", None)
     if msg is not None and getattr(msg, "parts", None):
         msg.parts = lower_a2ui_parts(msg.parts)
@@ -463,6 +511,9 @@ def _lower_event_parts(event: Any) -> None:
     artifact = getattr(event, "artifact", None)
     if artifact is not None and getattr(artifact, "parts", None):
         artifact.parts = lower_a2ui_parts(artifact.parts)
+    for item in getattr(event, "artifacts", None) or ():
+        if getattr(item, "parts", None):
+            item.parts = lower_a2ui_parts(item.parts)
 
 
 _SPECIALIST_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -638,47 +689,60 @@ async def generate_macro_with_gemini(
         candidates.append(fallback_model)
 
     last_error: Optional[Exception] = None
-    for idx, candidate in enumerate(candidates):
-        try:
-            response = await asyncio.wait_for(
-                client.aio.models.generate_content(
-                    model=candidate,
-                    contents=prompt,
-                    config=genai_types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.4,
+    try:
+        for idx, candidate in enumerate(candidates):
+            try:
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=candidate,
+                        contents=prompt,
+                        config=genai_types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            temperature=0.4,
+                        ),
                     ),
-                ),
-                timeout=timeout_sec,
-            )
-            raw_text = getattr(response, "text", "") or ""
-            parts = processor.parse_response(raw_text)
-            text_chunks = [
-                part.text.strip()
-                for part in parts
-                if isinstance(part, TextPart) and part.text.strip()
-            ]
-            a2ui_models = [
-                msg for part in parts if isinstance(part, A2uiPart) for msg in part.a2ui
-            ]
-            if not a2ui_models:
-                raise A2uiValidationError(
-                    "Model response contained no valid A2UI v1.0 Express block."
+                    timeout=timeout_sec,
                 )
-            macro_messages = to_message_dicts(a2ui_models)
-            return {
-                "reply": " ".join(text_chunks),
-                "express_dsl": raw_text,
-                "macro_messages": macro_messages,
-            }, candidate
-        except Exception as err:
-            last_error = err
-            if idx == 0 and len(candidates) > 1 and _is_model_unavailable_error(err):
-                continue
-            raise
+                raw_text = getattr(response, "text", "") or ""
+                parts = processor.parse_response(raw_text)
+                text_chunks = [
+                    part.text.strip()
+                    for part in parts
+                    if isinstance(part, TextPart) and part.text.strip()
+                ]
+                a2ui_models = [
+                    msg
+                    for part in parts
+                    if isinstance(part, A2uiPart)
+                    for msg in part.a2ui
+                ]
+                if not a2ui_models:
+                    raise A2uiValidationError(
+                        "Model response contained no valid A2UI v1.0 Express block."
+                    )
+                macro_messages = to_message_dicts(a2ui_models)
+                return {
+                    "reply": " ".join(text_chunks),
+                    "express_dsl": raw_text,
+                    "macro_messages": macro_messages,
+                }, candidate
+            except Exception as err:
+                last_error = err
+                if (
+                    idx == 0
+                    and len(candidates) > 1
+                    and _is_model_unavailable_error(err)
+                ):
+                    continue
+                raise
 
-    assert last_error is not None
-    raise last_error
+        assert last_error is not None
+        raise last_error
+    finally:
+        aio_client = getattr(client, "aio", None)
+        aclose = getattr(aio_client, "aclose", None)
+        if callable(aclose):
+            await aclose()
 
 
 # ---------------------------------------------------------------------------

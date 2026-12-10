@@ -46,6 +46,7 @@ from a2ui.builder.v1_0 import (
     DynamicNumber,
     DynamicString,
     DynamicValue,
+    FunctionCall,
 )
 from a2ui.core import A2uiValidationError, Catalog, CatalogApi
 from a2ui.core.schema import AgentToRendererMessage
@@ -248,9 +249,18 @@ def formatted(template: str) -> dict[str, Any]:
     return {"@call": "formatString", "args": {"value": template}}
 
 
-def _event(name: str, context: Optional[dict[str, Any]] = None) -> Action:
+def _event(
+    name: str,
+    context: Optional[dict[str, Any]] = None,
+    user_message: Optional[DynamicString] = None,
+) -> Action:
     """Creates an A2UI v1.0 event action without stringifying dynamic bindings."""
-    return Action(event=ActionEvent(name=name, context=context))
+    kwargs: dict[str, Any] = {"name": name}
+    if context is not None:
+        kwargs["context"] = context
+    if user_message is not None:
+        kwargs["userMessage"] = user_message
+    return Action(event=ActionEvent(**kwargs))
 
 
 # ---------------------------------------------------------------------------
@@ -429,8 +439,10 @@ def TrendExplanationCanvas(
                 MaterialButton(
                     label="Open video",
                     variant="basic",
-                    action=_event(
-                        "playVideo", {"url": video.url, "title": video.title}
+                    action=Action(
+                        function_call=FunctionCall(
+                            call="openUrl", args={"url": video.url}
+                        )
                     ),
                 )
             )
@@ -598,6 +610,9 @@ def TrendExplanationCanvas(
             action=_event(
                 "selectPlatformFilter",
                 {"trend_name": trend_name, "platform": platform_binding},
+                user_message=formatted(
+                    f"Filter social posts by ${{{platform_binding.path}}}"
+                ),
             ),
         ),
         social_block,
@@ -926,7 +941,7 @@ def CampaignOptimizationPanel(
         children=[
             MaterialText(text=heading, usageHint="h3"),
             MaterialText(
-                text=formatted(f"Total Budget Scenario: ${{{budget_path}}}K"),
+                text=formatted(f"Total Budget Scenario: $${{{budget_binding.path}}}K"),
                 usageHint="subtitle2",
             ),
             MaterialSlider(
@@ -942,7 +957,11 @@ def CampaignOptimizationPanel(
                 variant="raised",
                 color="primary",
                 action=_event(
-                    "applyMmmOptimization", {"total_budget_k": budget_binding}
+                    "applyMmmOptimization",
+                    {"total_budget_k": budget_binding},
+                    user_message=formatted(
+                        f"Apply recommended mix at $${{{budget_binding.path}}}K"
+                    ),
                 ),
             ),
         ],
@@ -1014,7 +1033,8 @@ def CampaignStudioShell(
         mmm_channels: Channel allocation rows passed into `CampaignOptimizationPanel`.
     """
     tab_binding = bind(tab_path)
-    budget_label = formatted(f"${{{budget_path}}}K")
+    budget_binding = bind(budget_path)
+    budget_label = formatted(f"$${{{budget_binding.path}}}K")
     asset_tab_content: ComponentBuilderNode
     if featured_asset_url:
         asset_tab_content = AssetApprovalCard(
@@ -1317,12 +1337,27 @@ def get_base_catalog_config() -> CatalogConfig:
     )
 
 
+@functools.lru_cache(maxsize=2)
+def _cached_macro_expander(
+    on_error: Literal["passthrough", "raise"],
+) -> MacroExpander:
+    base_catalog = load_base_catalog()
+    return MacroExpander(
+        CAMPAIGN_STUDIO_MACROS,
+        base_catalogs=[base_catalog],
+        protocol_version=A2UI_PROTOCOL_VERSION,
+        on_error=on_error,
+    )
+
+
 def create_macro_expander(
     *,
     passthrough_components: Optional[Sequence[str]] = None,
     on_error: Literal["passthrough", "raise"] = "raise",
 ) -> MacroExpander:
     """Creates an official `MacroExpander` bound to the v1.0 composite catalog."""
+    if passthrough_components is None:
+        return _cached_macro_expander(on_error)
     base_catalog = load_base_catalog()
     return MacroExpander(
         CAMPAIGN_STUDIO_MACROS,

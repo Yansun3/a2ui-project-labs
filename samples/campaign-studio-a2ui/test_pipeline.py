@@ -175,10 +175,18 @@ def test_two_way_path_bindings_and_nested_composition() -> None:
     assert apply_btn["action"]["event"]["context"]["total_budget_k"] == {
         "@path": "/mmm/custom_budget"
     }
+    assert apply_btn["action"]["event"]["userMessage"] == {
+        "@call": "formatString",
+        "args": {"value": "Apply recommended mix at $${/mmm/custom_budget}K"},
+    }
     assert len(fmt_texts) == 1
-    assert "/mmm/custom_budget" in fmt_texts[0]["text"]["args"]["value"]
+    assert (
+        fmt_texts[0]["text"]["args"]["value"]
+        == "Total Budget Scenario: $${/mmm/custom_budget}K"
+    )
 
-    # TrendExplanationCanvas shares `platform_path` across chips and action context.
+    # TrendExplanationCanvas shares `platform_path` across chips and action context,
+    # and opens external video URLs via the client-side `openUrl` function call.
     trend_comp, _ = interactive_demo.build_preset_macro_turn(
         "TrendExplanationCanvas", "Matcha"
     )
@@ -198,11 +206,26 @@ def test_two_way_path_bindings_and_nested_composition() -> None:
     t_comps = trend_lowered[1]["updateComponents"]["components"]
     chips = next(c for c in t_comps if c["component"] == "MaterialChips")
     tabs = next(c for c in t_comps if c["component"] == "MaterialTabs")
+    open_video_btn = next(
+        c
+        for c in t_comps
+        if c["component"] == "MaterialButton" and c.get("label") == "Open video"
+    )
     assert chips["value"] == {"@path": "/trend/platform"}
     assert chips["action"]["event"]["context"]["platform"] == {
         "@path": "/trend/platform"
     }
+    assert chips["action"]["event"]["userMessage"] == {
+        "@call": "formatString",
+        "args": {"value": "Filter social posts by ${/trend/platform}"},
+    }
     assert tabs["activeTab"] == {"@path": "/trend/active_tab"}
+    assert open_video_btn["action"] == {
+        "functionCall": {
+            "@call": "openUrl",
+            "args": {"url": "https://example.com/videos/hands-on-first-look"},
+        }
+    }
 
     # CampaignStudioShell composes CampaignOptimizationPanel + CampaignOverviewBoard.
     shell_comp, _ = interactive_demo.build_preset_macro_turn(
@@ -225,6 +248,12 @@ def test_two_way_path_bindings_and_nested_composition() -> None:
     assert any(
         c["component"] == "MaterialSlider"
         and c["value"] == {"@path": "/mmm/total_budget_k"}
+        for c in s_comps
+    )
+    assert any(
+        c["component"] == "MaterialText"
+        and c.get("text")
+        == {"@call": "formatString", "args": {"value": "$${/mmm/total_budget_k}K"}}
         for c in s_comps
     )
     assert any(
@@ -292,6 +321,7 @@ def test_macros_have_no_fabricated_fixture_defaults() -> None:
             },
         },
     ])
+    assert "openUrl" not in json.dumps(video_lowered)
     assert "playVideo" not in json.dumps(video_lowered)
 
     # TrendItem requires an explicit `id`.
@@ -615,6 +645,109 @@ def test_negotiate_capabilities_with_metadata_and_a2a_message() -> None:
     assert caps.can_emit_a2ui
     assert caps.renderer_data_model["surfaces"]["s1"]["tab"] == 1
 
+    # Malformed capability metadata degrades cleanly to plain text (never raises).
+    malformed = deploy_agent.negotiate_a2ui_capabilities({
+        "a2uiRendererCapabilities": "not-a-mapping",
+    })
+    assert not malformed.can_emit_a2ui
+    malformed_v1 = deploy_agent.negotiate_a2ui_capabilities({
+        "a2uiRendererCapabilities": {"1.0": "not-a-mapping"},
+    })
+    assert not malformed_v1.can_emit_a2ui
+
+
+def test_pruned_inference_catalog_and_cached_expander() -> None:
+    """Pruned inference catalog shrinks prompt size while preserving macro Express."""
+    pruned_processor = deploy_agent.create_request_processor(
+        surface_id="s-pruned", use_macros=True
+    )
+    unpruned_processor = deploy_agent.A2uiRequestProcessor(
+        [a2ui_macros.get_inference_catalog()],
+        format_factory=deploy_agent.ExpressFormatFactory(
+            surface_id="s-pruned",
+            allowed_messages=list(deploy_agent.ALLOWED_EXPRESS_MESSAGES),
+            version=a2ui_macros.A2UI_PROTOCOL_VERSION,
+        ),
+    )
+    assert (
+        len(pruned_processor.prompt_snippet)
+        < len(unpruned_processor.prompt_snippet) * 0.45
+    )
+    assert "TrendExplanationCanvas" in pruned_processor.prompt_snippet
+    assert a2ui_macros.create_macro_expander() is a2ui_macros.create_macro_expander()
+
+
+def test_lower_event_parts_handles_direct_message_and_task_artifacts() -> None:
+    """Direct A2A `Message` events and `Task.artifacts` lists expand macros cleanly."""
+    macro_turn = [
+        {
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "direct-1",
+                "catalogId": a2ui_macros.COMPOSITE_CATALOG_ID,
+            },
+        },
+        {
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": "direct-1",
+                "components": [{
+                    "id": "root",
+                    "component": "TrendInsightCard",
+                    "trend_id": "t-direct",
+                    "trend_name": "Direct Event Trend",
+                }],
+            },
+        },
+    ]
+    direct_msg = a2a_types.Message(
+        role=a2a_types.Role.agent,
+        messageId="agent-m-1",
+        parts=create_a2ui_parts(macro_turn, version="1.0"),
+    )
+    deploy_agent._lower_event_parts(direct_msg)
+    direct_msgs = get_a2ui_messages(direct_msg.parts)
+    direct_comps = [
+        c
+        for m in direct_msgs
+        for k in ("createSurface", "updateComponents")
+        if isinstance(m.get(k), dict) and isinstance(m[k].get("components"), list)
+        for c in m[k]["components"]
+    ]
+    assert len(direct_comps) >= 6
+    assert all(c["component"] not in a2ui_macros.MACRO_NAMES for c in direct_comps)
+
+    task_event = a2a_types.Task(
+        id="task-1",
+        contextId="ctx-1",
+        status=a2a_types.TaskStatus(state=a2a_types.TaskState.completed),
+        artifacts=[
+            a2a_types.Artifact(
+                artifactId="art-1",
+                parts=create_a2ui_parts(macro_turn, version="1.0"),
+            )
+        ],
+    )
+    deploy_agent._lower_event_parts(task_event)
+    art_msgs = get_a2ui_messages(task_event.artifacts[0].parts)
+    art_comps = [
+        c
+        for m in art_msgs
+        for k in ("createSurface", "updateComponents")
+        if isinstance(m.get(k), dict) and isinstance(m[k].get("components"), list)
+        for c in m[k]["components"]
+    ]
+    assert len(art_comps) >= 6
+    assert all(c["component"] not in a2ui_macros.MACRO_NAMES for c in art_comps)
+
+
+def test_allowed_component_props_supports_checkable_rule_key() -> None:
+    """Checkable composite catalog components permit `@checks`."""
+    allowed = deploy_agent._allowed_component_props()
+    assert "@checks" in allowed["MaterialInput"]
+    assert "@checks" in allowed["Slider"]
+    assert "@checks" not in allowed["MaterialText"]
+
 
 def test_adk_orchestrator_toolset_processor_store_and_a2a_lowering() -> None:
     store = A2uiProcessorStore()
@@ -771,8 +904,14 @@ def test_gemini_express_dsl_fallback_only_on_404() -> None:
                 raise _ErrorWithCode("404 model not found", 404)
             return types.SimpleNamespace(text=express_text)
 
+    closed_404 = False
+
+    async def _close_404() -> None:
+        nonlocal closed_404
+        closed_404 = True
+
     fake_404 = types.SimpleNamespace(
-        aio=types.SimpleNamespace(models=_AsyncModels404())
+        aio=types.SimpleNamespace(models=_AsyncModels404(), aclose=_close_404)
     )
     out, used = asyncio.run(
         deploy_agent.generate_macro_with_gemini(
@@ -784,6 +923,7 @@ def test_gemini_express_dsl_fallback_only_on_404() -> None:
             client_factory=lambda: fake_404,
         )
     )
+    assert closed_404 is True
     assert used == "model-b"
     assert seen == ["model-a", "model-b"]
     assert "spotlight card" in out["reply"]
@@ -799,6 +939,11 @@ def test_gemini_express_dsl_fallback_only_on_404() -> None:
     assert any(c.get("text") == "Fallback OK" for c in lowered_comps)
 
     seen_quota: list[str] = []
+    closed_429 = False
+
+    async def _close_429() -> None:
+        nonlocal closed_429
+        closed_429 = True
 
     class _AsyncModels429:
 
@@ -808,7 +953,7 @@ def test_gemini_express_dsl_fallback_only_on_404() -> None:
             raise _ErrorWithCode("429 quota exceeded", 429)
 
     fake_429 = types.SimpleNamespace(
-        aio=types.SimpleNamespace(models=_AsyncModels429())
+        aio=types.SimpleNamespace(models=_AsyncModels429(), aclose=_close_429)
     )
     with pytest.raises(_ErrorWithCode):
         asyncio.run(
@@ -822,6 +967,7 @@ def test_gemini_express_dsl_fallback_only_on_404() -> None:
             )
         )
     assert seen_quota == ["model-a"]
+    assert closed_429 is True
 
 
 # ---------------------------------------------------------------------------
@@ -945,6 +1091,92 @@ def test_inspector_http_endpoints_and_security_controls() -> None:
             assert resp.status == 413
         finally:
             conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_inspector_live_turn_after_preset_allocates_fresh_surface() -> None:
+    """Turn 1 preset followed by Turn 2 and Turn 3 live Express never collides."""
+    express_reply = (
+        "Live MMM plan ready.\n\n<a2ui>\n"
+        "$/mmm/total_budget_k = 650\n"
+        'root = CampaignOptimizationPanel(heading="Live MMM", '
+        'budget_path="/mmm/total_budget_k")\n'
+        "</a2ui>"
+    )
+
+    class _FakeLiveModels:
+
+        async def generate_content(self, **kwargs: object) -> object:
+            del kwargs
+            return types.SimpleNamespace(text=express_reply)
+
+    async def _fake_aclose() -> None:
+        return None
+
+    fake_client = types.SimpleNamespace(
+        aio=types.SimpleNamespace(models=_FakeLiveModels(), aclose=_fake_aclose)
+    )
+    handler_cls = interactive_demo.create_handler_class(
+        client_factory=lambda: fake_client
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _post(payload: dict[str, object]) -> tuple[int, dict[str, object]]:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    try:
+        # Turn 1: deterministic preset (mimics initial page load).
+        st1, body1 = _post({
+            "session_id": "s-live-seq",
+            "prompt": "Optimize Q4 channel budget with MMM",
+            "use_live_gemini": False,
+        })
+        assert st1 == 200
+        s1_id = body1["surface_id"]
+
+        # Turn 2: opt-in live Gemini passing prior surface_id deletes s1 and allocates s2.
+        st2, body2 = _post({
+            "session_id": "s-live-seq",
+            "surface_id": s1_id,
+            "prompt": "Optimize Q4 channel budget with MMM",
+            "macro_override": "CampaignOptimizationPanel",
+            "use_live_gemini": True,
+        })
+        assert st2 == 200
+        assert body2["backend_mode"] == "gemini_live_express"
+        s2_id = body2["surface_id"]
+        assert s2_id != s1_id
+        assert body2["expanded_messages"][0]["deleteSurface"]["surfaceId"] == s1_id
+        create_msg = body2["expanded_messages"][1]["createSurface"]
+        assert create_msg["surfaceId"] == s2_id
+        assert create_msg["dataModel"] == {"mmm": {"total_budget_k": 650}}
+
+        # Turn 3: another live turn omitting surface_id allocates a distinct s3.
+        st3, body3 = _post({
+            "session_id": "s-live-seq",
+            "prompt": "Optimize Q4 channel budget with MMM",
+            "macro_override": "CampaignOptimizationPanel",
+            "use_live_gemini": True,
+        })
+        assert st3 == 200
+        assert body3["surface_id"] not in {s1_id, s2_id}
     finally:
         server.shutdown()
         server.server_close()
